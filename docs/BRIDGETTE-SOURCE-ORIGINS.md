@@ -2,10 +2,15 @@
 
 Primary upstream: https://github.com/cbcoutinho/nextcloud-mcp-server
 
-Personal live-discovery inspiration: https://github.com/Rello/nextcloud-dynamic-mcp-server
+Personal Edition (PE) simplification inspiration: https://github.com/Rello/nextcloud-dynamic-mcp-server
 
-The retained v2.16.1 README explicitly credits Rello. Its discovery concept
-uses Nextcloud ocs_api_viewer. This acknowledgement is not evidence that the
+Rello informs PE simplification: a compact discovery/search/call interface
+for APIs exposed by Nextcloud ocs_api_viewer, rather than enumerating every
+discovered endpoint as a separate tool. The retained PE implementation also
+keeps the curated tools. This inspiration applies to PE; it does not redefine
+the Multi-user authentication or tenancy model.
+
+The retained v2.16.1 README explicitly credits Rello. This acknowledgement is not evidence that the
 Rello repository was merged into Bridgette's Git ancestry.
 
 ## Recovery source pins
