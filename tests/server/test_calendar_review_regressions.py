@@ -50,7 +50,9 @@ async def test_mcp_calendar_writes_and_occurrence_changes_in_trashed_calendar(
             },
         )
         assert series_result.is_error is False, series_result.content
-        series_uid = json.loads(series_result.content[0].text)["uid"]
+        series_payload = json.loads(series_result.content[0].text)
+        series_uid = series_payload["uid"]
+        series_etag = series_payload["etag"]
 
         occurrences = await nc_client.calendar.get_calendar_events(
             calendar_name,
@@ -114,7 +116,7 @@ async def test_mcp_calendar_writes_and_occurrence_changes_in_trashed_calendar(
             {
                 "calendar_name": calendar_name,
                 "event_uid": series_uid,
-                "recurrence_id": recurrence_ids[1],
+                "etag": series_etag,
                 "title": "Updated occurrence in trash",
                 "start_datetime": moved_start.strftime("%Y-%m-%dT%H:%M:%S"),
                 "end_datetime": (moved_start + timedelta(minutes=30)).strftime(
@@ -131,7 +133,6 @@ async def test_mcp_calendar_writes_and_occurrence_changes_in_trashed_calendar(
             {
                 "calendar_name": calendar_name,
                 "event_uid": series_uid,
-                "recurrence_id": recurrence_ids[2],
             },
         )
         assert delete_result.is_error is True
