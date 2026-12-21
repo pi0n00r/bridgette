@@ -584,6 +584,9 @@ def configure_calendar_tools(mcp: MCPServer):
         """Delete a calendar event.
 
         A missing event is reported as success (status 404) so retries are safe.
+        An unknown calendar raises ``CalendarNotFoundError`` and includes the
+        available calendar names. Use ``nc_calendar_list_calendars`` to discover
+        them.
         A server *refusal* — a scheduled/iMIP object, or a stale entry in the
         calendar trashbin holding the UID — comes back with ``success=False`` and
         a message explaining the likely cause, rather than raising.
@@ -941,6 +944,8 @@ def configure_calendar_tools(mcp: MCPServer):
             filter_criteria["status"] = status
         if location_contains is not None:
             filter_criteria["location_contains"] = location_contains
+        if calendar_name is not None:
+            filter_criteria["calendar_name"] = calendar_name
         # Add datetime strings for client compatibility
         if start_date:
             filter_criteria["start_date"] = start_date
