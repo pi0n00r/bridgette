@@ -2255,6 +2255,9 @@ class CalendarClient:
             href, ical_content, {"Content-Type": "text/calendar; charset=utf-8"}
         )
         if response.status >= 400:
+            logger.warning(
+                "Creating todo %s refused with %s", todo_uid, response.status
+            )
             raise dav_error_from_response(
                 response.status,
                 method="PUT",
