@@ -985,6 +985,7 @@ async def test_mcp_subtask_parent_lifecycle_does_not_change_parent_resources(
                 {
                     "calendar_name": calendar,
                     "todo_uid": child_uid,
+                    "etag": child["etag"],
                     "parent_uid": parent_uid,
                 },
             )

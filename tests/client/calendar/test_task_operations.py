@@ -569,7 +569,10 @@ async def test_subtask_parent_unchanged_on_create_reparent_and_clear(
         )
 
         await nc_client.calendar.update_todo(
-            calendar, child["uid"], {"parent_uid": parent_b["uid"]}
+            calendar,
+            child["uid"],
+            {"parent_uid": parent_b["uid"]},
+            etag=child_todo["etag"],
         )
         child_todo = next(
             item
@@ -586,7 +589,9 @@ async def test_subtask_parent_unchanged_on_create_reparent_and_clear(
             == original[parent_b["uid"]]
         )
 
-        await nc_client.calendar.update_todo(calendar, child["uid"], {"parent_uid": ""})
+        await nc_client.calendar.update_todo(
+            calendar, child["uid"], {"parent_uid": ""}, etag=child_todo["etag"]
+        )
         child_todo = next(
             item
             for item in await nc_client.calendar.list_todos(calendar)
