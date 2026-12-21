@@ -270,6 +270,11 @@ class TestLoginFlowCalendarTodos:
                 {"calendar_name": calendar_name},
             )
             assert list_result.is_error is False
+            todo_etag = next(
+                todo["etag"]
+                for todo in json.loads(list_result.content[0].text)["todos"]
+                if todo["uid"] == todo_uid
+            )
 
             # Update todo
             update_result = await nc_mcp_login_flow_client.call_tool(
@@ -277,6 +282,7 @@ class TestLoginFlowCalendarTodos:
                 {
                     "calendar_name": calendar_name,
                     "todo_uid": todo_uid,
+                    "etag": todo_etag,
                     "percent_complete": 50,
                 },
             )
