@@ -14,8 +14,6 @@ positional parameter is ``url`` — so the status string lands in ``exc.url``, n
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx2
 import pytest
 from caldav.lib import error as caldav_error
