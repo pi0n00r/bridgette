@@ -2002,6 +2002,7 @@ async def test_create_event_threads_organizer_into_the_put(mocker):
         return_value=mocker.Mock(url="https://x/e.ics")
     )
     mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(client, "_validate_calendar_name", mocker.AsyncMock())
     mocker.patch.object(client, "_get_calendar", return_value=calendar)
     resolve = mocker.patch.object(
         client, "_organizer_address", mocker.AsyncMock(return_value=_organizer())
@@ -2024,6 +2025,7 @@ async def test_create_event_without_attendees_skips_organizer_lookup(mocker):
         return_value=mocker.Mock(url="https://x/e.ics")
     )
     mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(client, "_validate_calendar_name", mocker.AsyncMock())
     mocker.patch.object(client, "_get_calendar", return_value=calendar)
     resolve = mocker.patch.object(client, "_organizer_address", mocker.AsyncMock())
 
@@ -2058,6 +2060,7 @@ async def test_update_event_resolves_organizer_for_legacy_attendees(mocker):
     event = mocker.Mock(data=stored, url="https://x/e.ics")
     event.load = mocker.Mock(return_value=None)
     mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(client, "_validate_calendar_name", mocker.AsyncMock())
     mocker.patch.object(client, "_get_calendar", return_value=mocker.Mock())
     mocker.patch.object(
         client, "_async_object_by_uid", mocker.AsyncMock(return_value=event)
