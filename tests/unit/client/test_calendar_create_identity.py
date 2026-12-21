@@ -236,13 +236,17 @@ async def test_invalid_supplied_uid_fails_before_dav_access(setup_client):
 async def test_omitted_uid_retains_ordinary_create_result_and_no_readback(setup_client):
     client, store = setup_client
     todo = SimpleNamespace(url="/dav/generated.ics")
-    calendar = SimpleNamespace(url="https://example.test/dav/main/", save_todo=AsyncMock(return_value=todo))
+    calendar = SimpleNamespace(
+        url="https://example.test/dav/main/", save_todo=AsyncMock(return_value=todo)
+    )
     if inspect.iscoroutinefunction(client._get_calendar):
         client._get_calendar = AsyncMock(return_value=calendar)
     else:
         client._get_calendar = lambda _name: calendar
     if isinstance(client, PackageCalendarClient):
-        client._dav_client.put = AsyncMock(return_value=SimpleNamespace(status=201, headers={"etag": '"ordinary"'}))
+        client._dav_client.put = AsyncMock(
+            return_value=SimpleNamespace(status=201, headers={"etag": '"ordinary"'})
+        )
     else:
         client._etag_after_create = AsyncMock(return_value='"ordinary"')
     client.get_todo = AsyncMock()

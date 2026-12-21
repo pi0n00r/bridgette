@@ -2256,7 +2256,9 @@ class CalendarClient:
         )
         if response.status >= 400:
             raise dav_error_from_response(
-                response.status, method="PUT", url=href,
+                response.status,
+                method="PUT",
+                url=href,
                 body=getattr(response, "raw", b"") or b"",
             )
         logger.debug("Created todo %s", todo_uid)

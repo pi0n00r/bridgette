@@ -180,7 +180,9 @@ async def test_trashed_calendar_occurrence_is_rejected_before_writes(
     write_event = mocker.patch.object(client._dav_client, "put", mocker.AsyncMock())
 
     with pytest.raises(CalendarNotFoundError):
-        await getattr(client, method)("trashed-calendar", "event-1", *args, etag='"known"')
+        await getattr(client, method)(
+            "trashed-calendar", "event-1", *args, etag='"known"'
+        )
 
     find_event.assert_not_awaited()
     write_event.assert_not_awaited()
