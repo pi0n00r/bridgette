@@ -528,7 +528,7 @@ async def _raw_todo(
     response = await nc_client.calendar._dav_client.request(str(todo.url), "GET")
     return (
         response._raw_body,
-        await nc_client.calendar._object_etag(todo),
+        await nc_client.calendar._get_object_etag(todo),
         str(todo.url),
     )
 
@@ -627,8 +627,8 @@ async def test_move_todo_keeps_raw_resource_and_returns_target_details(
             source_name,
             {
                 "summary": "Move fidelity",
-                "dtstart": "2026-12-01T09:00:00",
-                "due": "2026-12-01T10:00:00",
+                "dtstart": "2026-12-01T09:00:00Z",
+                "due": "2026-12-01T10:00:00Z",
                 "recurrence_rule": "FREQ=DAILY",
             },
         )
@@ -732,7 +732,7 @@ async def test_move_todo_stale_source_etag_preserves_concurrent_edit(
     """A concurrent source edit between ETag read and MOVE survives a 412."""
     source_name, target_name = temporary_calendar, shared_calendar_2
     created = await nc_client.calendar.create_todo(
-        source_name, {"summary": "Move race", "dtstart": "2026-12-01T09:00:00"}
+        source_name, {"summary": "Move race", "dtstart": "2026-12-01T09:00:00Z"}
     )
     uid = created["uid"]
     original_request = nc_client.calendar._dav_client.request

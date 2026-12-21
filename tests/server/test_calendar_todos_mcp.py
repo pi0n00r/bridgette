@@ -843,8 +843,8 @@ async def test_mcp_move_todo_returns_typed_success_and_moves_server_resource(
         source_name,
         {
             "summary": "MCP move",
-            "dtstart": "2026-12-01T09:00:00",
-            "due": "2026-12-01T10:00:00",
+            "dtstart": "2026-12-01T09:00:00Z",
+            "due": "2026-12-01T10:00:00Z",
             "recurrence_rule": "FREQ=WEEKLY",
         },
     )
@@ -922,7 +922,7 @@ async def _raw_calendar_todo(
     )
     await todo.load()
     response = await nc_client.calendar._dav_client.request(str(todo.url), "GET")
-    return response._raw_body, await nc_client.calendar._object_etag(todo)
+    return response._raw_body, await nc_client.calendar._get_object_etag(todo)
 
 
 async def test_mcp_subtask_parent_lifecycle_does_not_change_parent_resources(
