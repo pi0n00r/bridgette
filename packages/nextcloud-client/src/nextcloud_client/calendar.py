@@ -984,6 +984,7 @@ class CalendarClient:
             obj.props[dav.GetEtag.tag] = new_etag
             return str(new_etag)
         return await self._get_object_etag(obj, fresh=True)
+
     async def _validate_calendar_name(
         self,
         calendar_name: str,
