@@ -330,7 +330,7 @@ async def test_bulk_tool_refuses_truncated_matches_before_effects(operation):
         calendar_name="main",
         start_datetime=None,
         end_datetime=None,
-        filters=None,
+        filters={"calendar_name": "main"},
         limit=BULK_EVENT_LIMIT + 1,
     )
     calendar.delete_event.assert_not_awaited()
@@ -375,7 +375,7 @@ async def test_bulk_update_passes_calendar_scope_to_client():
         )
 
     bulk_update.assert_awaited_once_with(
-        {},
+        {"calendar_name": "main"},
         {"title": "Changed"},
         apply_to_series=False,
         calendar_name="main",

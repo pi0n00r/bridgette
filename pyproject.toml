@@ -1,6 +1,6 @@
 [project]
 name = "nextcloud-mcp-server"
-version = "0.272.0"
+version = "0.274.5"
 description = "Model Context Protocol (MCP) server for Nextcloud integration - enables AI assistants to interact with Nextcloud data"
 authors = [
     {name = "Chris Coutinho", email = "chris@coutinho.io"}
@@ -12,8 +12,8 @@ keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude",
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
     # Released in lockstep: commitizen bumps this pin with the version.
-    "nextcloud-client==0.272.0",
-    "mcp[cli] (>=2.3,<2.4)",
+    "nextcloud-client==0.274.5",
+    "mcp[cli] (>=2.4,<2.5)",
     "httpx2>=2.5.0",
     "jsonschema>=4.26.0,<5.0", # Personal live operation input validation
     # Imported directly at runtime. Each was previously reachable only because
@@ -44,7 +44,7 @@ dependencies = [
     "prometheus-client>=0.21.0", # Prometheus metrics
     "opentelemetry-api>=1.28.2", # OpenTelemetry API
     "opentelemetry-sdk>=1.28.2", # OpenTelemetry SDK
-    "starlette<1.11", # Upper bound bumped by Renovate as new minors are validated
+    "starlette<1.12", # Upper bound bumped by Renovate as new minors are validated
     "opentelemetry-instrumentation-asgi>=0.49b2", # Auto-instrument ASGI/Starlette
     "opentelemetry-instrumentation-httpx>=0.65b0", # HTTPX2ClientInstrumentor added in 0.65b0
     "opentelemetry-instrumentation-logging>=0.49b2", # Logging integration
@@ -153,7 +153,7 @@ extend_exclude = [".venv", "third_party", "packages", "plugins"]
 DEP001 = ["pytesseract"]
 
 [build-system]
-requires = ["uv_build>=0.13.3,<0.14.0"]
+requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv]
