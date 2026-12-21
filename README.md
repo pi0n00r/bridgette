@@ -11,6 +11,8 @@ AI-NOTICE:Scope=file
 AI-NOTICE:Contact=https://AImends.bajaj.com/
 -->
 
+> **Repository recovery:** Maintained standalone source is restored here on `maintenance/1.12.x` (v1.12.25) and `maintenance/2.x` (v2.16.1). See [source origins and merge discipline](docs/BRIDGETTE-SOURCE-ORIGINS.md) for PE/MU selection, upstream ancestry and publication sanitization. Older package/release links below are historical; no new binaries or deployment are claimed by this recovery.
+
 <div align="center">
 
 # Nextcloud MCP Server

@@ -44,3 +44,25 @@ Do not create an unrelated-history or empty merge merely to claim two parents.
 GitHub's single fork-parent relationship is separate from these two source origins.
 
 This document changes no runtime source and authorizes no deployment.
+
+## Publication recovery (2026-12-21)
+
+The restored repository is https://github.com/pi0n00r/bridgette. The separate Nextcloud app remains https://github.com/pi0n00r/bridgette-app.
+
+The original standalone history is retained privately. This publication copy removes private email metadata and historical private workspace details; affected commit IDs therefore differ. Commit counts and parent relationships were checked, and both exact primary-upstream merge bases above remain unchanged. No synthetic unrelated-history merge was introduced.
+
+| Source line | Publication branch | Restored tag | Publication commit |
+|---|---|---|---|
+| 1.12.x | `maintenance/1.12.x` | `v1.12.25` | `d93ff713d11998bc4613de60e8b410bcbb1bc4d2` |
+| 2.x | `maintenance/2.x` | `v2.16.1` | `3f6031d1ff8258fba245513078158dedde9c3ac6` |
+
+Both current source trees are byte-identical to their retained release trees. Both retain their original licences and attribution. These are restored source tags, not newly built or deployed releases.
+
+### Edition selection
+
+- 1.12.x contains the historical single-user and multi-user authentication paths controlled by `MCP_DEPLOYMENT_MODE`; it predates the explicit `BRIDGETTE_EDITION` selector.
+- 2.x includes both PE and MU in one tree: `BRIDGETTE_EDITION=personal` or `multi_user`. See [edition documentation](bridgette-editions.md).
+- Rello is the credited PE simplification inspiration. Primary-upstream Git ancestry is preserved; Rello is not falsely represented as an existing merge parent.
+
+GitHub Actions remain disabled during recovery. Restoring source does not prove current packages or production deployment. Future upstream changes must use reviewed merge branches and PE/MU regression testing.
+
