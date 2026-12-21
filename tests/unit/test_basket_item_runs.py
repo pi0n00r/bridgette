@@ -46,9 +46,11 @@ async def nc(tmp_path, monkeypatch):
     shared = RefreshTokenStorage(db_path=str(tmp_path / "server.db"))
     await shared.initialize()
     monkeypatch.setattr(storage, "_shared_instance", shared)
-    monkeypatch.setattr(store, "_uids", {})
     monkeypatch.setattr(store, "_BEAT_SECONDS", 0.01)
-    return _client("u")
+    try:
+        yield _client("u")
+    finally:
+        await shared.close()
 
 
 def _register(monkeypatch, run_item, *, prepare=None, in_place=False) -> None:

@@ -35,7 +35,7 @@ services:
     restart: always
 
   app:
-    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.12@sha256:1438206659a6390734e22dcc4479d40799fae705624657446d431cb4d4e20100}
+    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.12@sha256:ad7c9d301382ed1c2f4624ee55a087959ed6617f33fc193602fa940ed8494bdd}
     restart: always
     ports:
       - "127.0.0.1:8080:80"
@@ -233,7 +233,13 @@ services:
       - login-flow
 
   mcp:
-    build: .
+    # The MCP Apps view tests (tests/mcp_apps) run against this service, so it
+    # installs and enables the example plugin, whose page calls a view-callable
+    # tool.
+    build:
+      context: .
+      args:
+        PLUGINS: example
     restart: always
     command: ["--transport", "streamable-http"]
     depends_on:
@@ -253,6 +259,7 @@ services:
       - NEXTCLOUD_PASSWORD=admin
       - BRIDGETTE_EDITION=personal
       - NEXTCLOUD_PUBLIC_ISSUER_URL=http://localhost:8080
+      - EXAMPLE_PLUGIN_ENABLED=true
 
       # Pin the token DB inside the mcp-data volume so the runtime default
       # (ephemeral tempfile) doesn't silently apply inside containers.
@@ -422,7 +429,7 @@ services:
       - multi-user-basic
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
     command:
       - "start-dev"
       - "--import-realm"
@@ -708,7 +715,7 @@ services:
   # fulltextsearch_elasticsearch bundles clients for both Elasticsearch 8 and 9,
   # so either major works. No data volume: tests index what they create. Adapted from the compose lane in PR #2152.
   elasticsearch:
-    image: docker.io/library/elasticsearch:9.6.0@sha256:97bdf1be3e55c856549d281e53970879570476e111c6bc2dd07558d47c060c46
+    image: docker.io/library/elasticsearch:9.6.0@sha256:48b1ab981c4d6b5589eece05dcb26269fd4957105adcfadfca07a2c54b3f5b68
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false

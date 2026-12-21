@@ -5,6 +5,89 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.274.5 (2026-12-21)
+
+### Fix
+
+- **client**: redact credentials in the DEBUG request log
+
+## v0.274.4 (2026-12-21)
+
+### Fix
+
+- **pdf**: treat U+200B zero width space as a word separator
+
+## v0.274.3 (2026-12-20)
+
+### Fix
+
+- **renovate**: match aliased image names in packageRules
+
+## v0.274.2 (2026-12-20)
+
+### Fix
+
+- **baskets**: do not cache the owner UID by login name
+
+## v0.274.1 (2026-12-20)
+
+### Fix
+
+- **search**: map chunk bboxes into displayed space on rotated PDF pages
+
+## v0.274.0 (2026-12-20)
+
+### Feat
+
+- **example-plugin**: a page whose button calls a view-callable tool
+- **apps**: app_tool(opens_view=False) marks a tool a view may call
+
+## v0.273.1 (2026-12-20)
+
+### Fix
+
+- **deps**: update dependency mcp to >=2.4,<2.5
+
+### Refactor
+
+- let mcp 2.4 write tool results as compact JSON
+
+## v0.273.0 (2026-12-20)
+
+### Feat
+
+- **calendar**: todo parent links (RELATED-TO) and move between task lists
+
+### Fix
+
+- **calendar**: centralize visible-calendar validation
+- **calendar**: validate calendar_name against visible calendars; scope bulk update to calendar_name
+- **calendar**: move tasks atomically and leave parent resources untouched
+
+## v0.272.4 (2026-12-19)
+
+### Fix
+
+- **deps**: update dependency starlette to <1.12
+
+## v0.272.3 (2026-12-19)
+
+### Fix
+
+- **sar**: keep unsaved field edits and the typed folder path across redraws
+
+## v0.272.2 (2026-12-19)
+
+### Fix
+
+- **sar**: keep the Sharing section's state across redraws
+
+## v0.272.1 (2026-12-19)
+
+### Fix
+
+- **sar**: never expand connectives in detected names into bare forms
+
 ## v0.272.0 (2026-12-18)
 
 ### BREAKING CHANGE

@@ -236,12 +236,19 @@ async def test_invalid_supplied_uid_fails_before_dav_access(setup_client):
 async def test_omitted_uid_retains_ordinary_create_result_and_no_readback(setup_client):
     client, store = setup_client
     todo = SimpleNamespace(url="/dav/generated.ics")
-    calendar = SimpleNamespace(save_todo=AsyncMock(return_value=todo))
+    calendar = SimpleNamespace(
+        url="https://example.test/dav/main/", save_todo=AsyncMock(return_value=todo)
+    )
     if inspect.iscoroutinefunction(client._get_calendar):
         client._get_calendar = AsyncMock(return_value=calendar)
     else:
         client._get_calendar = lambda _name: calendar
-    client._etag_after_create = AsyncMock(return_value='"ordinary"')
+    if isinstance(client, PackageCalendarClient):
+        client._dav_client.put = AsyncMock(
+            return_value=SimpleNamespace(status=201, headers={"etag": '"ordinary"'})
+        )
+    else:
+        client._etag_after_create = AsyncMock(return_value='"ordinary"')
     client.get_todo = AsyncMock()
 
     result = await client.create_todo("main", {"summary": "Ordinary"})
@@ -249,5 +256,9 @@ async def test_omitted_uid_retains_ordinary_create_result_and_no_readback(setup_
     assert set(result) == {"uid", "href", "etag", "status_code"}
     assert result["status_code"] == 201
     assert result["etag"] == '"ordinary"'
-    assert set(calendar.save_todo.call_args.kwargs) == {"ical"}
+    if isinstance(client, PackageCalendarClient):
+        calendar.save_todo.assert_not_awaited()
+        client._dav_client.put.assert_awaited_once()
+    else:
+        calendar.save_todo.assert_awaited_once()
     client.get_todo.assert_not_awaited()
