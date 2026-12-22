@@ -16,7 +16,6 @@ id_token must surface as a 400 ``invalid_token`` JSONResponse and must
 not register a proxy code.
 """
 
-import json
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,12 +23,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cryptography.fernet import Fernet
 
+from nextcloud_mcp_server.auth.browser_oauth_routes import oauth_login_callback
 from nextcloud_mcp_server.auth.oauth_routes import (
     ASProxySession,
     _as_proxy_sessions,
     _oauth_callback_as_proxy,
     _proxy_codes,
-    oauth_callback,
     oauth_callback_nextcloud,
 )
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage
@@ -156,33 +155,33 @@ async def test_callback_unknown_state_returns_400(storage):
     assert await storage.get_oauth_session(state) is None
 
 
-@pytest.mark.parametrize("stored_flow_type", [None, "browser"])
-async def test_unified_callback_unmatched_state_returns_400(storage, stored_flow_type):
-    """The unified ``/oauth/callback`` only routes AS-proxy and Flow 2 states.
+async def test_browser_callback_unknown_state_returns_400(storage):
+    """Symmetric unknown-state contract for the browser-flow callback.
 
-    A state with no session, or with a session of any other flow type
-    (such as a leftover ``browser`` row), gets a 400 ``invalid_request``
-    JSON error: no redirect and no cookie.
+    Mirrors ``test_callback_unknown_state_returns_400`` for
+    ``oauth_login_callback`` — both callbacks must fail closed when the
+    oauth_session row is missing/expired (PR #758 round-6 review).
     """
-    state = f"state-unmatched-{stored_flow_type}"
-    if stored_flow_type is not None:
-        await storage.store_oauth_session(
-            session_id=state,
-            client_id="mcp-client",
-            client_redirect_uri="https://mcp.example.com/oauth/callback",
-            state=state,
-            flow_type=stored_flow_type,
-        )
-    assert state not in _as_proxy_sessions
+    state = "state-missing-browser"
 
-    request = _build_request(code="idp-auth-code", state=state, storage=storage)
+    request = MagicMock()
+    request.query_params = {"code": "idp-auth-code", "state": state}
+    request.cookies = {}
+    request.url_for = MagicMock(return_value="/oauth/login")
+    request.app.state.oauth_context = {
+        "storage": storage,
+        "oauth_client": None,  # Nextcloud-integrated mode
+        "config": {
+            "mcp_server_url": "https://mcp.example.com",
+            "client_id": "mcp-server",
+            "client_secret": "mcp-secret",
+        },
+    }
 
-    response = await oauth_callback(request)
+    response = await oauth_login_callback(request)
 
     assert response.status_code == 400
-    assert json.loads(bytes(response.body))["error"] == "invalid_request"
-    assert "location" not in response.headers
-    assert "set-cookie" not in response.headers
+    assert await storage.get_oauth_session(state) is None
 
 
 # ---------------------------------------------------------------------------
