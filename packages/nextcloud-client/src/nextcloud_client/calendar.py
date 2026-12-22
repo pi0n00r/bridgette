@@ -58,7 +58,6 @@ from .dav_errors import DavPreconditionFailed, dav_error_from_response
 from .dav_urls import encode_dav_url, is_valid_principal_id
 from .entity_tag import StrongEntityTagError, require_strong_entity_tag
 from .http import USER_AGENT
-from .log_safety import sanitize_url
 
 logger = logging.getLogger(__name__)
 

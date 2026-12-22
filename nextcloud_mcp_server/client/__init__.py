@@ -11,6 +11,7 @@ from httpx2 import (
     Response,
     Timeout,
 )
+from nextcloud_client.log_safety import describe_file, sanitize_url
 
 from ..controllers.notes_search import NotesSearchController
 from ..http import nextcloud_httpx_client, nextcloud_httpx_transport
@@ -31,7 +32,6 @@ from .tables import TablesClient
 from .talk import TalkClient
 from .users import UsersClient
 from .webdav import WebDAVClient
-from nextcloud_client.log_safety import describe_file, sanitize_url
 
 logger = logging.getLogger(__name__)
 

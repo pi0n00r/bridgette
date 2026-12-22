@@ -29,13 +29,13 @@ from httpx2 import (
     Response,
     codes,
 )
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.observability.metrics import (
     record_nextcloud_api_call,
     record_nextcloud_api_retry,
 )
 from nextcloud_mcp_server.observability.tracing import trace_nextcloud_api_call
-from nextcloud_client.log_safety import sanitize_url
 
 from .dav_errors import enrich_dav_error
 

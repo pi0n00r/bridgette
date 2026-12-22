@@ -14,9 +14,9 @@ from urllib.parse import urlencode
 from urllib.parse import urlparse as parse_url
 
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
-from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.auth.grant_ownership import ocs_whoami
 from nextcloud_mcp_server.auth.storage import get_shared_storage

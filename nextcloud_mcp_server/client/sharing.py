@@ -13,6 +13,7 @@
 
 import logging
 from typing import Any
+
 from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.models.sharing import (

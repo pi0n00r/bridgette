@@ -107,6 +107,15 @@ list fails at startup. A disallowed Host receives `421 Misdirected Request`;
 a disallowed browser Origin receives `403 Forbidden`. See
 [Transport security](configuration.md#transport-security) for settings.
 
+To turn Host checking on for a deployment, use the settings. No source change is needed:
+
+```bash
+MCP_DNS_REBINDING_PROTECTION=true
+MCP_ALLOWED_HOSTS=mcp.example.com,nextcloud-mcp-server.default.svc.cluster.local:*
+```
+
+`docs/configuration.md` → *Host check (opt-in)* says when this is worth doing.
+
 ## Testing
 
 - Configuration parsing and default compatibility tests

@@ -174,7 +174,7 @@ from starting:
    hybrid, BasicAuth MCP operations keep being served.
 
 **Which errors fail fast.** Only a `4xx`, or a configuration problem in the
-document (a missing `issuer` or `userinfo_endpoint`, no client credentials and
+document (a missing `issuer`, no client credentials and
 no DCR), found *during the foreground burst in LOGIN_FLOW mode* ends startup.
 After the hand-off the same errors are logged at error level, reported as
 `error`, and retried; a later success still completes setup. The hybrid never
@@ -1714,10 +1714,12 @@ aware of:
   in the background on a lifespan-owned task group — fire-and-forget, does
   **not** block the search response. Eviction failures are logged but never
   propagated; the next query will re-verify and re-attempt (self-healing).
-- **Failure modes**: transient errors (5xx, network) keep results visible
-  (fail open) so a flaky link does not silently shrink result pages; only
-  *definitive* misses (404 / 403, or a file no longer in the tag set) drop them.
-  If the file tag REPORT itself errors, all file results are kept (fail open).
+- **Failure modes**: when access cannot be checked (5xx, 401, network, a failed
+  file tag REPORT), the caller's own documents stay visible. Documents that
+  belong to or were indexed by someone else are withheld until a later search can
+  check them, so shared results can be missing during a Nextcloud outage. Nothing
+  is evicted for a failed check; only *definitive* misses (404 / 403, or a file no
+  longer in the tag set) are dropped and evicted.
 
 If eviction ever needs to be disabled (debugging, benchmarking), the
 `evict_on_missing=False` keyword argument on `verify_search_results()` skips
@@ -2651,6 +2653,12 @@ not support it in its Origin allowlist.
 
 The MCP SDK's separate Host check is opt-in. Its automatic localhost-only
 check would reject legitimate Docker service or reverse-proxy names.
+
+The `Origin` check above already refuses browser POSTs to `/mcp`, so this is an
+extra layer. Consider turning it on when the server runs on a workstation or a
+LAN in single-user BasicAuth mode, where `/mcp` has no client authentication.
+Behind a reverse proxy or ingress that only routes known hostnames, it adds
+little.
 
 | Variable | Default | Meaning |
 |---|---|---|

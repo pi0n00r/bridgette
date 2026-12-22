@@ -23,7 +23,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import anyio
 from httpx2 import HTTPStatusError, ReadError, RemoteProtocolError, Response
-from nextcloud_client.log_safety import describe_file, sanitize_url
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.observability.metrics import (
     document_download_truncated_total,

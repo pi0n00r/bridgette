@@ -1206,10 +1206,17 @@ class WebDAVClient(BaseNextcloudClient):
                 dest.unlink(missing_ok=True)
                 raise
 
-        logger.debug(
-            "Streamed %s to %s (%s bytes)", describe_file(None, path), dest, written
+            logger.debug(
+                "Streamed %s to %s (%s bytes)",
+                describe_file(None, path),
+                dest,
+                written,
+            )
+            return written, content_type, etag
+
+        raise last_exc or RuntimeError(
+            "Streamed WebDAV GET retry loop exited unexpectedly"
         )
-        return written, content_type, etag
 
     async def read_file(self, path: str) -> Tuple[bytes, str, Optional[str]]:
         """Read a file's content via WebDAV GET. Returns (content, content_type, etag).
