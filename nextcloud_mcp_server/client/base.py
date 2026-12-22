@@ -35,6 +35,7 @@ from nextcloud_mcp_server.observability.metrics import (
     record_nextcloud_api_retry,
 )
 from nextcloud_mcp_server.observability.tracing import trace_nextcloud_api_call
+from nextcloud_client.log_safety import sanitize_url
 
 from .dav_errors import enrich_dav_error
 
@@ -196,7 +197,7 @@ def retry_on_429(func):
             except RequestError as e:
                 logger.warning(
                     "RequestError %s: %s, Number of attempts: %s",
-                    e.request.url,
+                    sanitize_url(e.request.url),
                     e,
                     retries,
                 )
@@ -315,7 +316,7 @@ class BaseNextcloudClient(ABC):
         transport error it already is.
         """
         url = self._resolve_url(url)
-        logger.debug("Making streaming %s request to %s", method, url)
+        logger.debug("Making streaming %s request to %s", method, sanitize_url(url))
 
         # Tell the response event hook to keep its hands off this body. Without
         # it, log_response's aread() consumes the whole document before the
@@ -396,7 +397,7 @@ class BaseNextcloudClient(ABC):
             RequestError: On a transport failure.
         """
         url = self._resolve_url(url)
-        logger.debug("Making %s request to %s", method, url)
+        logger.debug("Making %s request to %s", method, sanitize_url(url))
 
         # Start timer for metrics
         start_time = time.time()

@@ -5,6 +5,7 @@ from typing import Any, Dict, List
 from urllib.parse import quote
 
 from httpx2 import Timeout
+from nextcloud_client.log_safety import sanitize_url
 
 from .base import BaseNextcloudClient
 
@@ -130,7 +131,7 @@ class CookbookClient(BaseNextcloudClient):
         Returns:
             Full imported recipe data
         """
-        logger.info("Importing recipe from URL: %s", url)
+        logger.info("Importing recipe from URL: %s", sanitize_url(url))
         response = await self._make_request(
             "POST",
             "/apps/cookbook/api/v1/import",

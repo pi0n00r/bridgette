@@ -15,6 +15,7 @@ import logging
 from typing import Any
 
 from .base import BaseNextcloudClient
+from .log_safety import describe_file
 from .models.sharing import SHARE_TYPES_REQUIRING_RECIPIENT, ShareType
 from .ocs import OCS_REQUEST_HEADERS, ocs_data, raise_for_ocs_status
 
@@ -155,7 +156,7 @@ class SharingClient(BaseNextcloudClient):
         logger.info(
             "Created share %s: %s -> %s (type=%s, permissions=%s)",
             share_data["id"],
-            path,
+            describe_file(share_data.get("file_source"), path),
             share_with,
             share_type,
             permissions,
@@ -221,7 +222,7 @@ class SharingClient(BaseNextcloudClient):
         logger.info(
             "Created public link %s: %s (permissions=%s, expire_date=%s)",
             share_data["id"],
-            path,
+            describe_file(share_data.get("file_source"), path),
             permissions,
             expire_date,
         )

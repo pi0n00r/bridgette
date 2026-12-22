@@ -13,6 +13,7 @@
 
 import logging
 from typing import Any
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.models.sharing import (
     SHARE_TYPES_REQUIRING_RECIPIENT,
@@ -152,8 +153,8 @@ class SharingClient(BaseNextcloudClient):
         logger.info(
             "Created share %s: %s -> %s (type=%s, permissions=%s)",
             share_data["id"],
-            path,
-            share_with,
+            describe_file(share_data.get("file_source"), path),
+            "[recipient set]" if share_with else "[no recipient]",
             share_type,
             permissions,
         )
@@ -218,7 +219,7 @@ class SharingClient(BaseNextcloudClient):
         logger.info(
             "Created public link %s: %s (permissions=%s, expire_date=%s)",
             share_data["id"],
-            path,
+            describe_file(share_data.get("file_source"), path),
             permissions,
             expire_date,
         )

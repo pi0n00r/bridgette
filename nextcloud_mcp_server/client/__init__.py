@@ -8,7 +8,6 @@ from httpx2 import (
     Auth,
     BasicAuth,
     Request,
-    RequestNotRead,
     Response,
     Timeout,
 )
@@ -32,60 +31,32 @@ from .tables import TablesClient
 from .talk import TalkClient
 from .users import UsersClient
 from .webdav import WebDAVClient
+from nextcloud_client.log_safety import describe_file, sanitize_url
 
 logger = logging.getLogger(__name__)
 
 
 async def log_request(request: Request) -> None:
-    """Log the outgoing request at DEBUG, without touching a streamed body.
-
-    httpx2 only buffers a request body up front when it is given as bytes, str,
-    form data or JSON. For a streamed body (an async iterable, or multipart
-    ``files=``) ``request.content`` raises ``RequestNotRead`` instead. It used
-    to be evaluated as a log argument even with DEBUG off, so any such request
-    on the shared client would fail in this hook before it was sent.
-    """
+    """Log request metadata without reading or recording the body."""
     if not logger.isEnabledFor(logging.DEBUG):
         return
     logger.debug(
         "Request event hook: %s %s - Waiting for content",
         request.method,
-        request.url,
+        sanitize_url(request.url),
     )
-    try:
-        body: object = request.content
-    except RequestNotRead:
-        body = "<streaming; body not read>"
-    logger.debug("Request body: %s", body)
-    logger.debug("Headers: %s", request.headers)
+    logger.debug("Request header count: %s", len(request.headers))
 
 
 async def log_response(response: Response):
-    """Log the response body at DEBUG, without ever consuming a streamed one.
-
-    Two bugs lived in the three lines this replaces, and together they defeated
-    the entire streamed-download path in production:
-
-    1. ``aread()`` ran **unconditionally**, while only the logging was gated by
-       DEBUG. Every response in the app was therefore fully buffered and
-       stringified regardless of log level, purely to serve a line nobody saw.
-    2. httpx2 invokes response hooks BEFORE the body is fetched, so on a streamed
-       GET that ``aread()`` pulled the whole document into memory and left the
-       caller's ``aiter_bytes()`` loop with nothing to stream. A 1 GB ingest
-       download became a 1 GB buffer plus its decoded ``.text`` copy -- ~3.6x the
-       file size resident -- which OOMKilled the fast-tier ingest workers.
-
-    So: bail out before the read when DEBUG is off, and never read a request the
-    caller marked as streaming.
-    """
+    """Log response status without consuming or recording the body."""
     if not logger.isEnabledFor(logging.DEBUG):
         return
     if response.request.extensions.get(STREAMING_REQUEST_EXTENSION):
         # Reading here would consume the stream the caller is about to iterate.
         logger.debug("Response [%s] <streaming; body not read>", response.status_code)
         return
-    await response.aread()
-    logger.debug("Response [%s] %s", response.status_code, response.text)
+    logger.debug("Response [%s]; body not logged", response.status_code)
 
 
 def _as_mime_tuple(value: str | Sequence[str] | None) -> tuple[str, ...]:
@@ -347,7 +318,7 @@ class NextcloudClient:
                     "Tag-based directory walk failed for %r (tag %r, mime %s): "
                     "%s. Files of that type under this folder will NOT be "
                     "indexed until the walk succeeds.",
-                    dir_path,
+                    describe_file(None, dir_path),
                     tag_name,
                     mime_type,
                     e,
@@ -439,7 +410,7 @@ class NextcloudClient:
                 logger.debug(
                     "Tag %r: directory %r expanded to %d descendant %s file(s)",
                     tag_name,
-                    dir_path,
+                    describe_file(None, dir_path),
                     added,
                     ", ".join(mime_types),
                 )

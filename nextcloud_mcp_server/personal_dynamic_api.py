@@ -434,9 +434,8 @@ class PersonalDynamicCatalogue:
                                         ) as exc:
                                             app_errors += 1
                                             logger.debug(
-                                                "Skipping unsupported Personal operation %s %s (%s)",
+                                                "Skipping unsupported Personal operation %s (%s)",
                                                 method.upper(),
-                                                path,
                                                 _error_summary(exc),
                                             )
                                 apps_result.append(
