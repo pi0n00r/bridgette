@@ -257,6 +257,8 @@ TLS-terminating reverse proxy.
 - [Container package](docs/container-package.md)
 - [Installation](docs/installation.md)
 - [Configuration](docs/configuration.md)
+- [Authentication](docs/authentication.md)
+- [Login Flow v2](docs/login-flow-v2.md)
 - [Running the server](docs/running.md)
 - [Troubleshooting](docs/troubleshooting.md)
 
@@ -279,6 +281,9 @@ TLS-terminating reverse proxy.
 - [Document processing configuration](docs/configuration.md)
 - [Observability](docs/observability.md)
 - [Database migrations](docs/database-migrations.md)
+- [Subject access requests](docs/subject-access-requests.md)
+- [Building a page for a plugin](docs/plugin-views.md)
+- [Comparison with Context Agent](docs/comparison-context-agent.md)
 - [Architecture decisions](docs/)
 
 ## Release Policy
