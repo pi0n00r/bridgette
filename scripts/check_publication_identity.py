@@ -50,7 +50,18 @@ class CandidateError(RuntimeError):
 
 def _normalized(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
-    return " ".join(normalized.split())
+    return " ".join(re.sub(r"[\W_]+", " ", normalized).split())
+
+
+def _compact(value: str) -> str:
+    return _normalized(value).replace(" ", "")
+
+
+def _contains_name(text: str, private_identity: str) -> bool:
+    return (
+        _normalized(private_identity) in _normalized(text)
+        or _compact(private_identity) in _compact(text)
+    )
 
 
 def _contains_private_identity(data: bytes, private_identity: str | None) -> bool:
@@ -60,7 +71,16 @@ def _contains_private_identity(data: bytes, private_identity: str | None) -> boo
     if private_bytes in data or private_bytes.lower() in data.lower():
         return True
     text = data.decode("utf-8", errors="ignore")
-    return _normalized(private_identity) in _normalized(text)
+    if _contains_name(text, private_identity):
+        return True
+    # Names in PDFs and generated metadata may be stored as UTF-16 without a
+    # byte-order mark. Inspect both orders when a blob contains NUL bytes.
+    if b"\x00" in data:
+        return any(
+            _contains_name(data.decode(codec, errors="ignore"), private_identity)
+            for codec in ("utf-16-le", "utf-16-be")
+        )
+    return False
 
 
 def _notice_author_findings(text: str, location: str) -> list[Finding]:
@@ -75,15 +95,13 @@ def _notice_author_findings(text: str, location: str) -> list[Finding]:
 def _scan_name(name: str, private_identity: str | None, location: str) -> list[Finding]:
     if private_identity is None:
         return []
-    if _normalized(private_identity) in _normalized(name):
+    if _contains_name(name, private_identity):
         return [Finding(location, "private operator identity in path")]
     return []
 
 
 def _display_location(location: str, private_identity: str | None) -> str:
-    if private_identity is not None and _normalized(private_identity) in _normalized(
-        location
-    ):
+    if private_identity is not None and _contains_name(location, private_identity):
         return "<redacted candidate path>"
     return location
 
@@ -184,7 +202,7 @@ def _scan_blob(
 def _read_candidate(path: Path) -> bytes:
     size = path.lstat().st_size
     if size > MAX_FILE_BYTES:
-        raise CandidateError(f"candidate exceeds inspection limit: {path}")
+        raise CandidateError("candidate exceeds inspection limit")
     if path.is_symlink():
         return os.readlink(path).encode("utf-8")
     return path.read_bytes()
@@ -213,7 +231,7 @@ def _tracked_files(root: Path) -> list[tuple[Path, str]]:
 
 def _candidate_files(path: Path) -> Iterable[tuple[Path, str]]:
     if not path.exists() and not path.is_symlink():
-        raise CandidateError(f"candidate does not exist: {path}")
+        raise CandidateError("candidate does not exist")
     if path.is_file() or path.is_symlink():
         yield path, f"candidate:{path}"
         return
