@@ -101,7 +101,10 @@ jobs:
         run: uv python install 3.11
 
       - name: Build publication distributions
-        run: (cd package-source && uv build --out-dir publication-dist)
+        run: |
+          cd package-source
+          uv build --sdist --out-dir publication-dist
+          uv build --wheel --out-dir publication-dist
 
       - name: Prepare exact publication-gate context
         run: |

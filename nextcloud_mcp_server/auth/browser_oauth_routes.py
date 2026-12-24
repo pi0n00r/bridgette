@@ -299,7 +299,10 @@ async def oauth_login(request: Request) -> RedirectResponse | JSONResponse:
             "resource": nextcloud_resource_uri,  # Request tokens for Nextcloud API access
         }
 
-        logger.debug("Building Nextcloud OIDC auth URL with parameter names: %s", list(idp_params))
+        logger.debug(
+            "Building Nextcloud OIDC auth URL with parameter names: %s",
+            list(idp_params),
+        )
 
         auth_url = f"{authorization_endpoint}?{urlencode(idp_params)}"
         logger.debug("Redirecting to Nextcloud OIDC login: %s", sanitize_url(auth_url))

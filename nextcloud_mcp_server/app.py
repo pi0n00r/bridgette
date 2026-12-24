@@ -1802,6 +1802,7 @@ async def setup_oauth_config(discovery: dict[str, Any], discovery_url: str):
             client_issuer
         ),  # Use client issuer (may be public override)
         resource_server_url=AnyHttpUrl(mcp_server_url),
+        validate_token_resource=False,
     )
 
     logger.info("OAuth configuration complete")
@@ -2410,6 +2411,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             resource_server_url=AnyHttpUrl(
                 settings.nextcloud_mcp_server_url or _default_mcp_server_url()
             ),
+            validate_token_resource=False,
         )
 
         async def _login_flow_attempt() -> None:

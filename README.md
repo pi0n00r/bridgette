@@ -11,7 +11,7 @@ AI-NOTICE:Scope=file
 AI-NOTICE:Contact=https://AImends.bajaj.com/
 -->
 
-> **Repository recovery:** Maintained standalone source is restored here on `maintenance/1.12.x` (v1.12.25) and `maintenance/2.x` (v2.16.1). See [source origins and merge discipline](docs/BRIDGETTE-SOURCE-ORIGINS.md) for PE/MU selection, upstream ancestry and publication sanitization. Older package/release links below are historical; no new binaries or deployment are claimed by this recovery.
+> **Standalone source:** The maintained lines are `maintenance/1.12.x` and `maintenance/2.x`. See [source origins and merge discipline](docs/BRIDGETTE-SOURCE-ORIGINS.md) for PE/MU selection, upstream ancestry and publication sanitization. Source releases, container packages and production deployment are separate states.
 
 <div align="center">
 
@@ -23,14 +23,14 @@ Give AI assistants controlled access to files, calendars, contacts, notes,
 Deck, Talk, and other Nextcloud application surfaces through 217 application
 tools, with capability-gated semantic search and SAR tools when configured.
 
-[![Tests](https://github.com/pi0n00r/nextcloud-mcp-server/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/pi0n00r/nextcloud-mcp-server/actions/workflows/test.yml)
-[![Latest release](https://img.shields.io/github/v/release/pi0n00r/nextcloud-mcp-server?label=release)](https://github.com/pi0n00r/nextcloud-mcp-server/releases/latest)
-[![Container](https://img.shields.io/badge/GHCR-v2.16.1-2496ED?logo=docker&logoColor=white)](https://github.com/pi0n00r/nextcloud-mcp-server/pkgs/container/nextcloud-mcp-server)
+[![Tests](https://github.com/pi0n00r/bridgette/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/pi0n00r/bridgette/actions/workflows/test.yml)
+[![Latest release](https://img.shields.io/github/v/release/pi0n00r/bridgette?label=release)](https://github.com/pi0n00r/bridgette/releases/latest)
+[![Container](https://img.shields.io/badge/GHCR-v2.16.1-2496ED?logo=docker&logoColor=white)](https://github.com/pi0n00r/bridgette/pkgs/container/nextcloud-mcp-server)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![License](https://img.shields.io/github/license/pi0n00r/nextcloud-mcp-server)](LICENSE)
+[![License](https://img.shields.io/github/license/pi0n00r/bridgette)](LICENSE)
 
 [Quick start](#quick-start) | [Capabilities](#nextcloud-capabilities) |
-[Packages](https://github.com/pi0n00r/nextcloud-mcp-server/pkgs/container/nextcloud-mcp-server) |
+[Packages](https://github.com/pi0n00r/bridgette/pkgs/container/nextcloud-mcp-server) |
 [Documentation](#documentation) | [Security](#security) |
 [Contributing](#contributing)
 
@@ -65,9 +65,9 @@ automation:
 |---|---|
 | **Current tool surface** | 217 tools across 16 Nextcloud application surfaces, plus capability-gated semantic search and 7 SAR tools |
 | **Transports** | Streamable HTTP and stdio |
-| **Latest Multi-User and Personal source release** | `v2.16.1` (application `0.274.5`): upstream 0.274.5 catch-up and calendar, credential logging and PDF fixes |
+| **Latest Multi-User and Personal source release** | `v2.17.0` (application `0.278.1`): upstream catch-up, privacy and token revocation fixes |
 | **Latest Multi-User and Personal package** | `ghcr.io/pi0n00r/nextcloud-mcp-server:v2.16.1` (application `0.274.5`) |
-| **Stable line** | `v1.12.24` (application `0.212.0`) |
+| **Stable line** | `v1.12.26` (application `0.212.0`) |
 | **Architectures** | `linux/amd64`, `linux/arm64` |
 | **Authentication** | Nextcloud app password |
 | **Operations** | Liveness/readiness probes, Prometheus metrics, OpenTelemetry |
@@ -161,8 +161,8 @@ deployment details and health-check configuration.
 For a local stdio integration:
 
 ```bash
-git clone --branch v2.16.1 --depth 1 \
-  https://github.com/pi0n00r/nextcloud-mcp-server.git
+git clone --branch v2.17.0 --depth 1 \
+  https://github.com/pi0n00r/bridgette.git
 cd nextcloud-mcp-server
 uv sync --locked
 
@@ -303,14 +303,14 @@ compatibility, or standalone-consumer reason.
 See [Release and package policy](docs/release-policy.md) for the event-driven
 burst signals and publication gates.
 
-- [Latest release](https://github.com/pi0n00r/nextcloud-mcp-server/releases/latest)
-- [Container package](https://github.com/pi0n00r/nextcloud-mcp-server/pkgs/container/nextcloud-mcp-server)
+- [Latest release](https://github.com/pi0n00r/bridgette/releases/latest)
+- [Container package](https://github.com/pi0n00r/bridgette/pkgs/container/nextcloud-mcp-server)
 - [Changelog](CHANGELOG.md)
 
 ## Security
 
 Do not report vulnerabilities through a public issue. Use
-[GitHub private vulnerability reporting](https://github.com/pi0n00r/nextcloud-mcp-server/security/advisories/new)
+[GitHub private vulnerability reporting](https://github.com/pi0n00r/bridgette/security/advisories/new)
 and review [SECURITY.md](SECURITY.md).
 
 For network deployments, terminate TLS at a trusted reverse proxy, keep the
@@ -322,8 +322,8 @@ allowed-host policy described in the configuration guide.
 Bug reports, focused fixes, documentation improvements, and new application
 integrations are welcome.
 
-- [Open an issue](https://github.com/pi0n00r/nextcloud-mcp-server/issues)
-- [Submit a pull request](https://github.com/pi0n00r/nextcloud-mcp-server/pulls)
+- [Open an issue](https://github.com/pi0n00r/bridgette/issues)
+- [Submit a pull request](https://github.com/pi0n00r/bridgette/pulls)
 - Target this repository's `master` branch and preserve the documented data
   integrity contracts
 - Multi-user contributions are especially welcome. The project is looking for

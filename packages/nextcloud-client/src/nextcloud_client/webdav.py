@@ -1453,7 +1453,11 @@ class WebDAVClient(BaseNextcloudClient):
     ) -> Dict[str, Any]:
         """Single-PUT write for small files."""
         webdav_path = self._webdav_path(path)
-        logger.debug("Writing file (simple PUT, %s bytes): %s", len(content), describe_file(None, path))
+        logger.debug(
+            "Writing file (simple PUT, %s bytes): %s",
+            len(content),
+            describe_file(None, path),
+        )
         headers = {
             "Content-Type": content_type,
             **_write_precondition_header(if_match),
@@ -1559,7 +1563,9 @@ class WebDAVClient(BaseNextcloudClient):
             )
             if conflict is not None:
                 return conflict
-            logger.error("HTTP error writing file %s: %s", describe_file(None, path), error)
+            logger.error(
+                "HTTP error writing file %s: %s", describe_file(None, path), error
+            )
             raise
 
         logger.debug("Successfully wrote file %s", describe_file(None, path))
