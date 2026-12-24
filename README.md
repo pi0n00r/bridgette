@@ -65,7 +65,7 @@ automation:
 |---|---|
 | **Current tool surface** | 217 tools across 16 Nextcloud application surfaces, plus capability-gated semantic search and 7 SAR tools |
 | **Transports** | Streamable HTTP and stdio |
-| **Latest Multi-User and Personal source release** | `v2.17.0` (application `0.278.1`): upstream catch-up, privacy and token revocation fixes |
+| **Latest Multi-User and Personal source release** | `v2.17.0` (application `0.278.3`): upstream catch-up, privacy and token revocation fixes |
 | **Latest Multi-User and Personal package** | `ghcr.io/pi0n00r/nextcloud-mcp-server:v2.16.1` (application `0.274.5`) |
 | **Stable line** | `v1.12.26` (application `0.212.0`) |
 | **Architectures** | `linux/amd64`, `linux/arm64` |
