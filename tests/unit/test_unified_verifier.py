@@ -1997,3 +1997,21 @@ async def test_introspection_sends_client_credentials_in_the_body(base_settings)
         "client_secret": "test-client-secret",
     }
     assert "auth" not in kwargs
+
+
+def test_verified_token_cache_is_bounded_and_lru(base_settings):
+    verifier = UnifiedTokenVerifier(base_settings)
+    expiry = time.time() + 300
+    first_key = hashlib.sha256(b"first-token").hexdigest()
+
+    with patch("nextcloud_mcp_server.auth.unified_verifier._TOKEN_CACHE_MAXSIZE", 3):
+        verifier._cache_put(first_key, ({"sub": "testuser"}, expiry))
+        verifier._cache_put("mgmt:second", ({"sub": "testuser"}, expiry))
+        verifier._cache_put("mgmt:third", ({"sub": "testuser"}, expiry))
+
+        assert verifier._get_cached_token("first-token") is not None
+        verifier._cache_put("mgmt:fourth", ({"sub": "testuser"}, expiry))
+
+    assert len(verifier._token_cache) == 3
+    assert first_key in verifier._token_cache
+    assert "mgmt:second" not in verifier._token_cache

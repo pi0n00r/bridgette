@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
@@ -35,6 +36,7 @@ from nextcloud_mcp_server.utils.parsing import split_csv
 from ..http import nextcloud_httpx_client
 
 logger = logging.getLogger(__name__)
+_TOKEN_CACHE_MAXSIZE = 4096
 
 
 class UnifiedTokenVerifier(TokenVerifier):
@@ -101,7 +103,9 @@ class UnifiedTokenVerifier(TokenVerifier):
                 self.valid_issuers.append(host)
 
         # Token cache: token_hash -> (userinfo, expiry_timestamp)
-        self._token_cache: dict[str, tuple[dict[str, Any], float]] = {}
+        self._token_cache: OrderedDict[str, tuple[dict[str, Any], float]] = (
+            OrderedDict()
+        )
         self.cache_ttl = 3600  # 1 hour default
         # Userinfo responses carry no token `exp`, so userinfo-validated opaque
         # tokens fall back to a TTL here. Keep it short: a revoked/expired token
@@ -221,6 +225,7 @@ class UnifiedTokenVerifier(TokenVerifier):
             userinfo, expiry = self._token_cache[cache_key]
             if time.time() < expiry:
                 logger.debug("Management API token found in cache")
+                self._token_cache.move_to_end(cache_key)
                 oauth_token_cache_hits_total.labels(hit="true").inc()
                 username = userinfo.get("sub") or userinfo.get("preferred_username")
                 scope_string = userinfo.get("scope", "")
@@ -1117,7 +1122,7 @@ class UnifiedTokenVerifier(TokenVerifier):
         }
         if via_userinfo:
             userinfo["_auth_via_userinfo"] = True
-        self._token_cache[cache_key] = (userinfo, exp)
+        self._cache_put(cache_key, (userinfo, exp))
 
         return AccessToken(
             token=token,
@@ -1149,6 +1154,8 @@ class UnifiedTokenVerifier(TokenVerifier):
             del self._token_cache[token_hash]
             return None
 
+        self._token_cache.move_to_end(token_hash)
+
         # Return cached AccessToken
         username = userinfo.get("sub") or userinfo.get("preferred_username")
         scope_string = userinfo.get("scope", "")
@@ -1161,6 +1168,12 @@ class UnifiedTokenVerifier(TokenVerifier):
             expires_at=int(expiry),
             resource=username,
         )
+
+    def _cache_put(self, cache_key: str, entry: tuple[dict[str, Any], float]) -> None:
+        self._token_cache[cache_key] = entry
+        self._token_cache.move_to_end(cache_key)
+        if len(self._token_cache) > _TOKEN_CACHE_MAXSIZE:
+            self._token_cache.popitem(last=False)
 
     def clear_cache(self):
         """Clear the token cache."""
