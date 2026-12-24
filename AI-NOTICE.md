@@ -23,6 +23,9 @@ The checker validates AI-NOTICE authors in tracked source and scans exact build
 candidates for a private operator identity supplied only at publication time.
 The private comparison value must never be committed, printed by diagnostics or
 placed in a test fixture.
+It must come from the authoritative private identity record. A generated alias
+or placeholder does not protect that identity. If the verified value is
+unavailable, publication stays closed.
 
 The gate applies prospectively. It does not authorize rewriting Git history or
 changing checksum-bound, previously published packages.
