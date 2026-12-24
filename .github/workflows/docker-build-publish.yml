@@ -216,8 +216,8 @@ jobs:
           provenance: false
           sbom: false
           labels: |
-            org.opencontainers.image.source=https://github.com/pi0n00r/nextcloud-mcp-server
-            org.opencontainers.image.url=https://github.com/pi0n00r/nextcloud-mcp-server/pkgs/container/nextcloud-mcp-server
+            org.opencontainers.image.source=https://github.com/pi0n00r/bridgette
+            org.opencontainers.image.url=https://github.com/pi0n00r/bridgette/pkgs/container/nextcloud-mcp-server
             org.opencontainers.image.version=${{ env.PACKAGE_TAG }}
             org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
             org.opencontainers.image.title=nextcloud-mcp-server
