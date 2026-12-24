@@ -58,10 +58,9 @@ def _compact(value: str) -> str:
 
 
 def _contains_name(text: str, private_identity: str) -> bool:
-    return (
-        _normalized(private_identity) in _normalized(text)
-        or _compact(private_identity) in _compact(text)
-    )
+    return _normalized(private_identity) in _normalized(text) or _compact(
+        private_identity
+    ) in _compact(text)
 
 
 def _contains_private_identity(data: bytes, private_identity: str | None) -> bool:
