@@ -213,6 +213,33 @@ def test_private_identity_matches_with_unicode_case_and_whitespace_folding(
     ]
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"Example-Operator Private Name",
+        b"ExampleOperatorPrivateName",
+        "Example Operator Private Name".encode("utf-16-le"),
+        "Example Operator Private Name".encode("utf-16-be"),
+    ],
+)
+def test_private_identity_rejects_separator_and_utf16_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: bytes
+) -> None:
+    _set_private(tmp_path, monkeypatch)
+    candidate = tmp_path / "candidate.bin"
+    candidate.write_bytes(payload)
+
+    findings, _ = gate.inspect(
+        git_tree=None,
+        candidates=[candidate],
+        require_private_comparison=True,
+    )
+
+    assert [item.reason for item in findings] == [
+        "private operator identity in content"
+    ]
+
+
 @pytest.mark.parametrize("mode", [0o400, 0o640, 0o644])
 def test_private_identity_file_requires_exact_0600(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
