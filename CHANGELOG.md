@@ -1,5 +1,14 @@
 # Changelog - MCP Server
 
+## Unreleased Bridgette 1.12.x fixes
+
+- Preserve a Deck card's completion time when editing other fields; an explicit empty completion value reopens the card.
+- Accept unresolved Deck share participants and board owners, and nullable display names.
+- Retry CalDAV discovery after an outage and report failed calendar listings as errors rather than empty calendars.
+
+Backported from upstream commits 8063e30c, f2ae70a5 and f45cad2d.
+The newer card-ID-only lookup feature remains in the 2.x train.
+
 All notable changes to the Nextcloud MCP Server will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
