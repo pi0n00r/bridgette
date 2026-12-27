@@ -154,7 +154,7 @@ def _normalize_duedate(duedate: Optional[str]) -> Optional[str]:
     not validate, and rejecting a format Deck might accept would be worse than
     forwarding it.
 
-    Also used for ``startdate``, which Deck parses the same way.
+    Also used for ``startdate`` and ``done``, which Deck parses the same way.
 
     An empty string maps to ``None`` so "clear the due date" is expressible;
     previously it went on the wire as ``""``, where Deck's behaviour is undefined.
@@ -459,6 +459,22 @@ class DeckClient(BaseNextcloudClient):
         )
         return DeckCard(**response.json())
 
+    async def get_card_by_id(self, card_id: int) -> DeckCard:
+        """Get a card from its id alone, archived cards included.
+
+        Uses Deck's internal ``/apps/deck/cards/{cardId}`` route (the one its
+        web UI reads, and the target of its ``/card/{cardId}`` links). Like the
+        v1.1 API route, ``CardController::read`` checks read permission on the
+        card and returns ``CardService::find``, so every attachment type is
+        included; unlike it, no board or stack id is needed.
+        """
+        response = await self._make_request(
+            "GET",
+            f"/apps/deck/cards/{card_id}",
+            headers=self._get_deck_headers(),
+        )
+        return DeckCard(**response.json())
+
     async def create_card(
         self,
         board_id: int,
@@ -533,11 +549,14 @@ class DeckClient(BaseNextcloudClient):
         legitimate first position and ``archived=False`` is meaningful, so
         ``order or current.order`` would silently discard both.
 
-        ``done`` is deliberately not carried over. ``move_card_to_board``'s
-        docstring records that the internal route does not accept a ``done``
-        value, so the two routes genuinely differ here; preserving it blind could
-        re-stamp a done timestamp. Left as an explicit omission pending an
-        integration test that shows whether this route clears it.
+        ``done`` is carried over too: Deck's ``CardService::update`` sets ``done``
+        to null when the key is missing from the request (nextcloud/deck#5491),
+        so omitting it silently marked a done card as not done on every edit.
+        The current value is sent back in the UTC ``Z`` form, or ``null`` for a
+        card that is not done. An explicit date is normalised like ``duedate``.
+        An empty or whitespace-only ``done`` means "mark as not done" and goes
+        on the wire as ``null``: Deck turns ``""`` into ``new \\DateTime("")``,
+        which is the current time, so ``""`` would stamp "now" instead.
 
         ``startdate`` and ``color`` (Deck >= 1.18) are carried over like
         ``duedate``: the 1.18.x ``CardService::update`` nulls both when the key
@@ -562,7 +581,9 @@ class DeckClient(BaseNextcloudClient):
                 startdate if startdate is not None else _isoformat(current.startdate)
             ),
             "archived": archived if archived is not None else current.archived,
-            **({"done": done} if done is not None else {}),
+            "done": _normalize_duedate(
+                done if done is not None else _isoformat(current.done)
+            ),
             # current.color is sent back as Deck stored it, unvalidated.
             "color": _normalize_color(color) if color is not None else current.color,
         }

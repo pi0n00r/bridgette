@@ -5,6 +5,31 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.279.3 (2026-12-26)
+
+### Fix
+
+- **calendar**: retry failed CalDAV discovery and raise on failed listing
+
+## v0.279.2 (2026-12-26)
+
+### Fix
+
+- **deck**: accept unresolved share participants and board owners
+
+## v0.279.1 (2026-12-26)
+
+### Fix
+
+- **deck**: carry done over on card update and clear it with done=""
+
+## v0.279.0 (2026-12-24)
+
+### Feat
+
+- **deck**: open a card by card_id alone in deck_get_card
+- **deck**: make stack_id optional in deck_get_card
+
 ## v0.278.3 (2026-12-24)
 
 ### Fix

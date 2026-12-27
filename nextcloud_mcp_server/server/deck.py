@@ -600,6 +600,28 @@ async def _archived_cards_by_stack(
     }
 
 
+async def _find_card_stack_id(
+    client: NextcloudClient, board_id: int, card_id: int
+) -> int:
+    """Find the stack holding ``card_id`` on ``board_id``.
+
+    Looks in the board's active stacks first and only then in its archived
+    stacks (the active listing excludes archived cards). Reads this one board
+    only. Raises ``ToolError`` when the card is on neither.
+    """
+    for stack in await client.deck.get_stacks(board_id):
+        if any(card.id == card_id for card in stack.cards or []):
+            return stack.id
+    archived = await _archived_cards_by_stack(client, board_id)
+    for stack_id, cards in archived.items():
+        if any(card.id == card_id for card in cards):
+            return stack_id
+    raise ToolError(
+        f"Card {card_id} is not on board {board_id} "
+        "(active and archived cards searched); check the board id."
+    )
+
+
 def _append_archived_cards(stack: DeckStack, extra: list[DeckCard]) -> None:
     """Append archived cards onto a stack's existing card list, in place.
 
@@ -1166,12 +1188,37 @@ async def deck_get_board_overview(
 @with_links
 @instrument_tool
 async def deck_get_card(
-    ctx: Context, board_id: int, stack_id: int, card_id: int
+    ctx: Context,
+    card_id: int,
+    board_id: int | None = None,
+    stack_id: int | None = None,
 ) -> DeckCard:
-    """Get details of a specific Nextcloud Deck card"""
+    """Get details of a specific Nextcloud Deck card, attachments included.
+
+    Only ``card_id`` is required, and archived cards are found too.
+
+    - ``card_id`` alone (for example from a ``nc_semantic_search``
+      ``deck_card`` result or a Deck ``/card/{id}`` link): one request that
+      reads the card by its id.
+    - ``board_id`` and ``stack_id`` as well: one request to the card on that
+      stack, as before.
+    - ``board_id`` without ``stack_id``: the server finds the card's stack on
+      that board (its active stacks, then its archived stacks), which costs up
+      to two extra requests and fails if the card is not on that board. Leave
+      ``board_id`` out too, or pass ``stack_id``, to save those requests.
+
+    Args:
+        card_id: The ID of the card
+        board_id: The ID of the board holding the card (optional)
+        stack_id: The ID of the card's stack (optional, used only together
+            with board_id)
+    """
     client = await get_client(ctx)
-    card = await client.deck.get_card(board_id, stack_id, card_id)
-    return card
+    if board_id is None:
+        return await client.deck.get_card_by_id(card_id)
+    if stack_id is None:
+        stack_id = await _find_card_stack_id(client, board_id, card_id)
+    return await client.deck.get_card(board_id, stack_id, card_id)
 
 
 @require_scopes("deck.read")
@@ -1430,9 +1477,12 @@ async def deck_update_card(
         type: New type for the card
         owner: New owner for the card
         order: New order for the card
-        duedate: New due date for the card (ISO-8601 format)
+        duedate: New due date for the card (ISO-8601 format).
+            Pass an empty string to clear it.
         archived: Whether the card should be archived
-        done: Completion date for the card (ISO-8601 format)
+        done: Completion date (ISO-8601 format) to mark the card as done.
+            Pass an empty string to mark the card as not done (clears the
+            done date). Leave it out to keep the card's current done state.
         startdate: New start date for the card (ISO-8601 format).
             Pass an empty string to clear it.
         color: New card color as hex RGB, e.g. "FF0000".
@@ -1556,6 +1606,9 @@ async def deck_reorder_card(
     the SAME board. To move a card to a stack on a DIFFERENT board, use
     deck_move_card_to_board instead — reordering across boards is rejected
     because it would orphan the card's board-scoped labels.
+
+    Moving a card to another stack does not change its done state: a done
+    card stays done. Use deck_update_card with done="" to mark it as not done.
 
     Args:
         board_id: The ID of the board

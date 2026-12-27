@@ -792,3 +792,225 @@ async def test_deck_get_stacks_and_overview_include_archived_mcp(
     # status="archived": only the archived card, open card excluded.
     assert await stacks_card_ids("archived") == [archived_id]
     assert await overview_card_ids("archived") == [archived_id]
+
+
+async def _open_card_ids(nc_mcp_client: ClientSession, board_id: int, stack_id: int):
+    """Card IDs deck_get_cards lists under its default ``status="open"``."""
+    result = await nc_mcp_client.call_tool(
+        "deck_get_cards",
+        {"board_id": board_id, "stack_id": stack_id, "status": "open"},
+    )
+    assert result.is_error is False, f"deck_get_cards failed: {result.content}"
+    return {c["id"] for c in json.loads(result.content[0].text)["cards"]}
+
+
+async def _update_card_mcp(nc_mcp_client: ClientSession, card_data: dict, **fields):
+    result = await nc_mcp_client.call_tool(
+        "deck_update_card",
+        {
+            "board_id": card_data["boardId"],
+            "stack_id": card_data["stackId"],
+            "card_id": card_data["id"],
+            **fields,
+        },
+    )
+    assert result.is_error is False, f"deck_update_card failed: {result.content}"
+
+
+async def test_deck_update_card_empty_done_marks_not_done_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    """``done=""`` reopens a done card (it shows under status="open" again)
+    and leaves the rest of the card untouched."""
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    label = await nc_client.deck.create_label(
+        board_id, f"Label {uuid.uuid4().hex[:6]}", "00AA00"
+    )
+    await nc_client.deck.assign_label_to_card(board_id, stack_id, card_id, label.id)
+    await _update_card_mcp(
+        nc_mcp_client,
+        card_data,
+        duedate="2031-03-01T09:00:00Z",
+        done="2030-06-01T12:00:00Z",
+    )
+    done_card = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert done_card.done is not None
+    assert card_id not in await _open_card_ids(nc_mcp_client, board_id, stack_id)
+
+    await _update_card_mcp(nc_mcp_client, card_data, done="")
+
+    reopened = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert reopened.done is None
+    assert card_id in await _open_card_ids(nc_mcp_client, board_id, stack_id)
+    assert reopened.title == card_data["title"]
+    assert reopened.description == card_data["description"]
+    assert reopened.stackId == stack_id
+    assert reopened.duedate == done_card.duedate
+    assert {lbl.id for lbl in reopened.labels or []} == {label.id}
+
+
+async def test_deck_update_card_title_only_keeps_done_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    """Deck nulls ``done`` when the update omits it, so a title-only edit of a
+    done card used to reopen it."""
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    await _update_card_mcp(nc_mcp_client, card_data, done="2030-06-01T12:00:00Z")
+    before = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert before.done is not None
+
+    await _update_card_mcp(nc_mcp_client, card_data, title="Renamed while done")
+
+    after = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert after.title == "Renamed while done"
+    assert after.done == before.done
+
+
+async def test_deck_update_card_empty_duedate_clears_it_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    await _update_card_mcp(nc_mcp_client, card_data, duedate="2031-03-01T09:00:00Z")
+    assert (await nc_client.deck.get_card(board_id, stack_id, card_id)).duedate
+
+    await _update_card_mcp(nc_mcp_client, card_data, duedate="")
+
+    assert (await nc_client.deck.get_card(board_id, stack_id, card_id)).duedate is None
+
+
+# Boards whose share participant does not resolve ----------------------------
+
+
+async def _read_board_via_mcp(nc_mcp_client: ClientSession, board_id: int) -> dict:
+    result = await nc_mcp_client.call_tool("deck_get_board", {"board_id": board_id})
+    assert result.is_error is False, f"deck_get_board failed: {result.content}"
+    return json.loads(result.content[0].text)
+
+
+async def _list_boards_via_mcp(nc_mcp_client: ClientSession, detail: str) -> list[dict]:
+    result = await nc_mcp_client.call_tool("deck_get_boards", {"detail": detail})
+    assert result.is_error is False, (
+        f"deck_get_boards(detail={detail!r}) failed: {result.content}"
+    )
+    return json.loads(result.content[0].text)["boards"]
+
+
+def _participant_id(participant) -> str:
+    """The id of an ACL participant in either the object or the string form."""
+    return participant if isinstance(participant, str) else participant["uid"]
+
+
+async def test_deck_board_with_unknown_group_share_mcp(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient
+):
+    """A share with a group id that does not exist keeps the board readable.
+
+    Deck stores the share without checking the group, and then serializes its
+    participant as the plain id string. The board tools must still parse it.
+
+    Deck stores the share row before its ``AclCreatedEvent`` listeners run, and
+    one of them (``AclCreatedRemovedListener``) calls ``getUsers()`` on the
+    missing group, so the request can answer 500 although the share exists.
+    The test accepts that answer and checks the stored share through the tools.
+    """
+    board = await nc_client.deck.create_board(
+        f"Stale Share Board {uuid.uuid4().hex[:8]}", "00AAFF"
+    )
+    missing_group = f"former-group-{uuid.uuid4().hex[:8]}"
+    try:
+        try:
+            acl = await nc_client.deck.add_acl_rule(
+                board_id=board.id,
+                type=1,
+                participant=missing_group,
+                permission_edit=False,
+                permission_share=False,
+                permission_manage=False,
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code != 500:
+                raise
+            logger.info("Deck answered 500 after storing the unknown-group share")
+        else:
+            assert _participant_id(acl.participant) == missing_group
+
+        board_data = await _read_board_via_mcp(nc_mcp_client, board.id)
+        shares = {
+            _participant_id(a["participant"]): a
+            for a in board_data["acl"]
+            if a["type"] == 1
+        }
+        assert missing_group in shares, f"Share missing from {board_data['acl']}"
+
+        summaries = await _list_boards_via_mcp(nc_mcp_client, "summary")
+        assert board.id in [b["id"] for b in summaries]
+
+        full = await _list_boards_via_mcp(nc_mcp_client, "full")
+        listed = next(b for b in full if b["id"] == board.id)
+        assert missing_group in [
+            _participant_id(a["participant"]) for a in listed["acl"]
+        ]
+    finally:
+        await nc_client.deck.delete_board(board.id)
+
+
+async def test_deck_board_shared_with_deleted_user_mcp(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, test_user
+):
+    """Sharing a board with a user who is then deleted keeps it readable.
+
+    Current Deck removes the deleted user's shares, so the share is usually
+    gone afterwards; the test records which case it saw instead of requiring
+    one. Either way, reading the board and the board list must succeed.
+    """
+    userid = test_user["userid"]
+    await nc_client.users.create_user(**test_user)
+    board = await nc_client.deck.create_board(
+        f"Deleted User Board {uuid.uuid4().hex[:8]}", "AA00FF"
+    )
+    try:
+        await nc_client.deck.add_acl_rule(
+            board_id=board.id,
+            type=0,
+            participant=userid,
+            permission_edit=True,
+            permission_share=False,
+            permission_manage=False,
+        )
+        await nc_client.users.delete_user(userid)
+
+        board_data = await _read_board_via_mcp(nc_mcp_client, board.id)
+        share_kept = userid in [
+            _participant_id(a["participant"]) for a in board_data["acl"]
+        ]
+        logger.info(
+            "Share with the deleted user is %s after deletion",
+            "still present" if share_kept else "removed",
+        )
+
+        for detail in ("summary", "full"):
+            boards = await _list_boards_via_mcp(nc_mcp_client, detail)
+            assert board.id in [b["id"] for b in boards]
+    finally:
+        await nc_client.deck.delete_board(board.id)
