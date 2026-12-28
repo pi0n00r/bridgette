@@ -16,12 +16,12 @@ AI-NOTICE:Contact=https://AImends.bajaj.com/
 The published container package has a versioned tag and an immutable index digest:
 
 ```bash
-ghcr.io/pi0n00r/nextcloud-mcp-server:v2.14.1
+ghcr.io/pi0n00r/nextcloud-mcp-server:v2.18.0
 ```
 
-Index digest: `sha256:0bd4c2c9ec91f8e498d8b333c9cea142d57f6cf6a043bfa6647f41ca35978a7f`.
+Index digest: `sha256:42b8d267d69cf0d581739e1182db5d19517c87e3407daf0879d430e48fb1565a`.
 
-[Browse published package versions](https://github.com/pi0n00r/nextcloud-mcp-server/pkgs/container/nextcloud-mcp-server).
+[Browse published package versions](https://github.com/pi0n00r/bridgette/pkgs/container/nextcloud-mcp-server).
 
 The image is published as a multi-architecture Docker image for `linux/amd64`
 and `linux/arm64`.
@@ -54,7 +54,7 @@ docker run --detach --name nextcloud-mcp \
   --health-timeout 5s \
   --health-retries 3 \
   --health-start-period 20s \
-  ghcr.io/pi0n00r/nextcloud-mcp-server:v2.14.1
+  ghcr.io/pi0n00r/nextcloud-mcp-server:v2.18.0
 ```
 
 Then connect the MCP client to:
@@ -85,5 +85,5 @@ http://[::1]:8000/health/ready
   checks.
 - The package uses the exact package tag and does not publish a floating
   `latest` tag.
-- Package `v2.14.1` is built from application version `0.268.3` at source
-  revision `09d5ca231eae423f2df694cf14aad01d5ca7c2fb`.
+- Package `v2.18.0` is built from application version `0.279.3` at source
+  revision `9c7ef8749f7e39331c840f6b97f3ab456e06284a`.
