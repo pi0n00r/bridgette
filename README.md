@@ -162,7 +162,7 @@ For a local stdio integration:
 
 ```bash
 git clone --branch v2.17.0 --depth 1 \
-  https://github.com/pi0n00r/bridgette.git
+  https://github.com/pi0n00r/bridgette.git nextcloud-mcp-server
 cd nextcloud-mcp-server
 uv sync --locked
 
