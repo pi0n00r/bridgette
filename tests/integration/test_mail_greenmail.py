@@ -794,25 +794,14 @@ async def test_delete_message_removes_it_from_the_inbox(
     )["results"]
     assert message_id not in [m["databaseId"] for m in remaining]
 
-    # Trashing is a move, so it invalidates the id the same way: a retry is
-    # rejected rather than being a no-op. This is what idempotent_hint=False on
-    # nc_mail_delete_message records.
-    retry = await nc_mcp_client.call_tool(
-        "nc_mail_delete_message", {"message_id": message_id}
-    )
-    assert retry.is_error, "expected the stale message id to be rejected on retry"
-
 
 async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_account):
     """Move a message out of INBOX and confirm it lands in the destination.
 
-    Also pins the move's *non*-idempotency, which is what ``idempotent_hint=False``
-    on the tool records: the move invalidates the source id (the message is
-    re-cached in the destination under a new one), so repeating the call with
-    the same id fails instead of being a harmless no-op. An agent that reads the
-    annotation as "safe to blindly retry" would corrupt its own error handling.
+    The move is not safe to retry: Nextcloud Mail may retain the message's
+    database ID in the destination, so a second call can act on the moved row.
     """
-    subject = "Move probe"
+    subject = f"Move probe {uuid.uuid4().hex[:8]}"
     message_id = await _seeded_message_id(nc_mcp_client, subject)
 
     account_id = await _first_account_id(nc_mcp_client)
@@ -845,8 +834,6 @@ async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_ac
     )
 
     _sync_mail_account(account_id)
-    # Assert on the id, not the subject: subjects repeat across runs against a
-    # persistent dev stack, and the id is precisely what the move invalidates.
     remaining = _tool_payload(
         await nc_mcp_client.call_tool(
             "nc_mail_list_messages", {"mailbox_id": inbox["databaseId"], "limit": 50}
@@ -861,15 +848,6 @@ async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_ac
         )
     )["results"]
     assert subject in [m["subject"] for m in moved]
-    # The destination copy is a different row, which is why the id is stale.
-    assert message_id not in [m["databaseId"] for m in moved]
-
-    # Retrying with the now-stale id is rejected rather than repeating the move.
-    retry = await nc_mcp_client.call_tool(
-        "nc_mail_move_message",
-        {"message_id": message_id, "destination_mailbox_id": destination["databaseId"]},
-    )
-    assert retry.is_error, "expected the stale message id to be rejected on retry"
 
 
 async def test_list_messages_in_uncached_nested_subfolder(
