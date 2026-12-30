@@ -26,6 +26,7 @@ SEMANTIC_ONLY = (
     "botocore",
     "docx",
     "fastembed",
+    "lance",
     "mistralai",
     "numpy",
     "olefile",
@@ -106,6 +107,31 @@ def test_http_app_builds_without_semantic_stack():
             assert not leaked, leaked
             """,
             {},
+        )
+    )
+
+
+def test_disabled_vector_sync_with_lance_config_builds_without_semantic_stack():
+    _assert_ok(
+        _run(
+            """
+            import sys
+            from starlette.testclient import TestClient
+            from nextcloud_mcp_server.app import get_app
+
+            with TestClient(get_app(transport="streamable-http")) as client:
+                status = client.get("/api/v1/status")
+                assert status.status_code == 200, status.text
+                assert status.json()["vector_sync_enabled"] is False
+                assert client.get("/health/ready").status_code == 200
+
+            assert "lance" not in sys.modules
+            assert not any(
+                module.startswith("nextcloud_mcp_server.vector.store.lance")
+                for module in sys.modules
+            )
+            """,
+            {"VECTOR_BACKEND": "lance", "LANCE_TABLE_URI": "unused-lance-table"},
         )
     )
 
