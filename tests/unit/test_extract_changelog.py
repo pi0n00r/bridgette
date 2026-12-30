@@ -78,6 +78,21 @@ def test_does_not_match_a_longer_version_prefix(changelog: Path):
     assert result.stdout == "### Fix\n\n- an older, unrelated release\n"
 
 
+def test_extracts_bridgette_product_release_heading(changelog: Path):
+    changelog.write_text(
+        "## Bridgette v1.12.29 (2026-12-30)\n\n"
+        "A qualification fix.\n\n"
+        "## Bridgette v1.12.28 (2026-12-30)\n\n"
+        "Prior notes.\n",
+        encoding="utf-8",
+    )
+
+    result = run_extract("v1.12.29", changelog)
+
+    assert result.returncode == 0
+    assert result.stdout == "A qualification fix.\n"
+
+
 def test_last_section_stops_at_end_of_file(changelog: Path):
     result = run_extract("v0.2.0", changelog)
 

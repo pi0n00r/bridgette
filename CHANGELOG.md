@@ -5,6 +5,22 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## Bridgette v3.0.1 (2026-12-30)
+
+This successor incorporates the first-review fixes after the v3.0.0 source tag.
+The v3 public contract changes and migration guide still apply.
+
+### Fixed
+
+- Recheck live file access before returning cached indexed-search context.
+- Bind OAuth refresh rotation to the checked grant when requests race.
+- Keep Lance imports opt-in and resolve relative Lance table paths correctly.
+- Reconcile buffered document readers and finish Qdrant index creation before
+  the client is published.
+- Correct mail attachment paths and indexed document ID filtering.
+
+Package publication, deployment, and LKG designation are separate gates.
+
 ## Bridgette v3.0.0 (2026-12-30)
 
 This standalone source release incorporates upstream application `0.300.1`.
