@@ -553,7 +553,8 @@ async def _ensure_payload_indexes(
 ) -> None:
     """Create payload indexes for fields used in exact-match filters.
 
-    Called by ``QdrantVectorStore.ensure_ready`` on every start. The
+    Called before the shared client is published and by
+    ``QdrantVectorStore.ensure_ready`` on every start. The
     ``excerpt`` text index is added when ``exact_match_index`` is true (the
     setting ``EXACT_MATCH_INDEX_ENABLED`` when None).
 
@@ -574,13 +575,9 @@ async def _ensure_payload_indexes(
             ``get_qdrant_client``'s dimension-validation step) should pass
             it through to avoid a duplicate round-trip.
     """
-    # Mirror the broad swallow in `_backfill_doc_id_to_string`: the singleton
-    # in `get_qdrant_client` is already assigned by the time this function
-    # runs, so a transient `get_collection` failure (timeout, DNS blip)
-    # propagating out would leave the process holding a usable client with
-    # the migration silently skipped on every subsequent call. Log ERROR
-    # (no traceback — this is an expected transient) and return; the next
-    # process restart retries from scratch.
+    # A transient collection-info failure during an explicit ensure_ready
+    # leaves the caller's client usable, but missing indexes may need a later
+    # restart to recover. Log the failure without hiding its scope.
     if existing_schema is None:
         try:
             collection_info = await client.get_collection(collection_name)
@@ -1047,10 +1044,8 @@ async def get_qdrant_client() -> AsyncQdrantClient:
                 )
 
                 # Existing collections may pre-date the doc_id normalization /
-                # payload-index work. Backfill here, before
-                # ``QdrantVectorStore.ensure_ready`` repairs the payload indexes
-                # (called at every start), so the indexes are built over the
-                # string values written here.
+                # payload-index work. Backfill before creating missing indexes
+                # so they are built over the string values written here.
                 await _backfill_doc_id_to_string(
                     provisional, collection_name, expected_dimension
                 )
@@ -1086,7 +1081,6 @@ async def get_qdrant_client() -> AsyncQdrantClient:
                     expected_dimension,
                     embedding_model,
                 )
-                # Payload indexes: created by ``QdrantVectorStore.ensure_ready``.
 
             # ADR-042 step 3: decided before publishing, so no caller can see
             # the client with the flag still unset. A new collection takes the
@@ -1103,13 +1097,17 @@ async def get_qdrant_client() -> AsyncQdrantClient:
             _image_vector_ready = await _ensure_image_vector(
                 provisional, collection_name, existing_vectors
             )
+            await _ensure_payload_indexes(
+                provisional,
+                collection_name,
+                existing_schema=(collection_info.payload_schema or {})
+                if collection_info is not None
+                else {},
+                exact_match_index=settings.exact_match_index_enabled,
+            )
 
-            # Publish only after the migration awaits completed. From this
-            # point on, fast-path callers may short-circuit the lock and
-            # use the client. The payload indexes are not created here:
-            # ``QdrantVectorStore.ensure_ready`` creates the missing ones
-            # afterwards, at every start, so a caller outside the app startup
-            # must call it before relying on them.
+            # Publish after the backfill and payload-index pass: a fast-path
+            # caller may issue a filtered query as soon as it sees this client.
             _qdrant_client = provisional
 
     # Lock released. ``_qdrant_client`` is guaranteed non-None here:

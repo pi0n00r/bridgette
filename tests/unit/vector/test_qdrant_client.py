@@ -1105,7 +1105,22 @@ async def test_get_qdrant_client_creates_collection_on_local_mode_value_error(
         lambda *a, **kw: provisional,
     )
 
+    original_indexes = qdrant_module._ensure_payload_indexes
+
+    async def indexes_before_publication(*args, **kwargs):
+        assert qdrant_module.opened_qdrant_client() is None
+        await original_indexes(*args, **kwargs)
+
+    mocker.patch.object(
+        qdrant_module, "_ensure_payload_indexes", side_effect=indexes_before_publication
+    )
     client = await get_qdrant_client()
+
+    indexed = {
+        call.kwargs["field_name"]
+        for call in provisional.create_payload_index.await_args_list
+    }
+    assert set(_PAYLOAD_INDEX_FIELDS) <= indexed
 
     # Local/in-memory mode is wrapped in the thread-offload proxy (issue #926),
     # so the returned client is the proxy over ``provisional`` rather than the
