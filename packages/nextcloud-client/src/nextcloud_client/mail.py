@@ -39,11 +39,13 @@ import base64
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from email.message import Message
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from urllib.parse import quote
 
+import anyio
 from httpx2 import HTTPStatusError, RequestError, Response, TimeoutException
 
 from .base import BaseNextcloudClient
@@ -55,6 +57,8 @@ from .ocs import (
 
 logger = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 # Nextcloud's primary blue. Shared with the nc_mail_create_tag tool so the two
 # defaults cannot drift into creating differently-coloured tags for the same
 # nominal "default".
@@ -62,11 +66,55 @@ DEFAULT_TAG_COLOR = "#0082c9"
 SYNC_CONFLICT_RETRY_DELAY_SECONDS = 0.25
 MESSAGE_LIST_CONFLICT_MAX_ATTEMPTS = 20
 
+# Pause between two attempts at a locked mailbox: doubles up to the maximum.
+_LOCK_RETRY_MIN_SECONDS = 0.25
+_LOCK_RETRY_MAX_SECONDS = 1.0
+
 _DATE_BOUND = re.compile(r"(?<!\S)(start|end):(\S+)")
 
 
 class InvalidSearchFilter(ValueError):
     """A Mail search filter the client refuses to send."""
+
+
+class AttachmentsDroppedError(Exception):
+    """Mail kept fewer attachments than were asked for. Nothing was sent.
+
+    Mail drops a ``cloud`` attachment without any error when it cannot read
+    the file (missing, in a share with download disabled) or cannot store its
+    copy (``UploadException``), see ``AttachmentService::handleCloudAttachment``.
+    The create response lists the attachments it kept, so the staged message is
+    discarded and this is raised instead of sending or saving it without them.
+
+    Attributes:
+        requested: The paths that were asked for, in order.
+        kept: The file names of the attachments Mail kept.
+    """
+
+    def __init__(self, requested: list[str], kept: list[str]):
+        self.requested = requested
+        self.kept = kept
+        super().__init__(
+            f"Mail kept {len(kept)} of {len(requested)} attachment(s); "
+            f"dropped: {', '.join(self.dropped) or 'unknown'}"
+        )
+
+    @property
+    def dropped(self) -> list[str]:
+        """Requested paths whose file name is not among the kept ones.
+
+        Best effort: Mail reports file names, not paths, so two requested
+        files with the same name are told apart by count only.
+        """
+        remaining = list(self.kept)
+        dropped = []
+        for path in self.requested:
+            name = path.rstrip("/").rsplit("/", 1)[-1]
+            if name in remaining:
+                remaining.remove(name)
+            else:
+                dropped.append(path)
+        return dropped
 
 
 class MailboxNotCachedError(Exception):
@@ -101,6 +149,34 @@ def _is_not_cached_error(error: HTTPStatusError) -> bool:
         error.response.status_code == 400
         and "MailboxNotCachedException" in error.response.text
     )
+
+
+def is_mailbox_locked_error(error: HTTPStatusError) -> bool:
+    """True for Mail's answer while a sync holds the mailbox (HTTP 409).
+
+    Mail refuses to list a locked mailbox at all, even from its cache
+    (``MailboxLockedException``).
+    """
+    return error.response.status_code == 409
+
+
+async def _wait_while_locked(request: Callable[[], Awaitable[T]], wait: float) -> T:
+    """Send *request*, again if the mailbox is locked, for up to *wait* seconds.
+
+    Raises the last 409 when the mailbox stays locked. Never sleeps past the
+    end of the wait, so every attempt starts with time left.
+    """
+    ends_at = time.monotonic() + wait
+    pause = _LOCK_RETRY_MIN_SECONDS
+    while True:
+        try:
+            return await request()
+        except HTTPStatusError as e:
+            if not is_mailbox_locked_error(e) or ends_at - time.monotonic() <= pause:
+                raise
+        logger.debug("Mailbox locked by another sync; retrying in %.2fs", pause)
+        await anyio.sleep(pause)
+        pause = min(pause * 2, _LOCK_RETRY_MAX_SECONDS)
 
 
 def _to_epoch(token: str, value: str) -> str:
@@ -347,6 +423,7 @@ class MailClient(BaseNextcloudClient):
         limit: int = 20,
         view: str | None = None,
         sync_if_uncached: bool = True,
+        lock_wait: float | None = None,
     ) -> list[dict[str, Any]]:
         """List messages in a mailbox.
 
@@ -363,6 +440,10 @@ class MailClient(BaseNextcloudClient):
             sync_if_uncached: Run the initial sync and retry when Mail has never
                 cached the mailbox (default). ``False`` raises
                 :class:`MailboxNotCachedError` instead.
+            lock_wait: Explicit seconds to keep trying while another sync
+                holds the mailbox. Zero fails at once. The default preserves
+                the bounded compatibility retry for message listing after
+                sync. An explicit wait also applies to initial sync rounds.
 
         Returns:
             List of message summary dicts.
@@ -370,6 +451,8 @@ class MailClient(BaseNextcloudClient):
         Raises:
             MailboxNotCachedError: The mailbox is not cached and
                 ``sync_if_uncached`` is false.
+            HTTPStatusError: Mail refused the request, with status 409 if the
+                mailbox was still locked after ``lock_wait``.
         """
         params: dict[str, Any] = {
             "mailboxId": mailbox_id,
@@ -382,8 +465,16 @@ class MailClient(BaseNextcloudClient):
         if view is not None:
             params["view"] = view
 
+        async def read() -> Any:
+            return await self._api_get("/messages", params=params)
+
+        async def read_with_retry() -> Any:
+            if lock_wait is None:
+                return await self._list_messages_after_sync(params)
+            return await _wait_while_locked(read, lock_wait)
+
         try:
-            data = await self._list_messages_after_sync(params)
+            data = await read_with_retry()
         except HTTPStatusError as e:
             # Mail answers 400 (MailboxNotCachedException) for a mailbox it has
             # never synced from IMAP. Background sync only covers INBOX, so
@@ -394,8 +485,8 @@ class MailClient(BaseNextcloudClient):
             if not sync_if_uncached:
                 raise MailboxNotCachedError(mailbox_id) from e
             logger.debug("Mailbox %s not cached; running initial sync", mailbox_id)
-            await self.sync_mailbox(mailbox_id)
-            data = await self._list_messages_after_sync(params)
+            await self.sync_mailbox(mailbox_id, lock_wait=lock_wait or 0)
+            data = await read_with_retry()
         return data if isinstance(data, list) else []
 
     async def _list_messages_after_sync(
@@ -419,6 +510,7 @@ class MailClient(BaseNextcloudClient):
         max_rounds: int = 20,
         *,
         deadline: float | None = None,
+        lock_wait: float = 0,
     ) -> bool:
         """Run Mail's initial IMAP→DB sync for a mailbox so it can be listed.
 
@@ -426,7 +518,8 @@ class MailClient(BaseNextcloudClient):
         ``init=true``. A large mailbox is cached in chunks: Mail answers 202
         until the initial sync completes, so repeat until it stops. Mail keeps
         the chunks it has written, so a later call continues where this one
-        stopped.
+        stopped. While another sync holds the mailbox, a round is repeated
+        for as long as the budget allows, or ``lock_wait`` without one.
 
         Args:
             mailbox_id: The mailbox database ID.
@@ -436,31 +529,57 @@ class MailClient(BaseNextcloudClient):
                 and no new round starts once it is spent. A request re-sent
                 after a connect failure reuses that timeout, so the budget can
                 be overrun by a slow connect.
+            lock_wait: Seconds each round may wait for a locked mailbox. Only
+                used without a ``deadline``.
 
         Returns:
             True once Mail reports the initial sync complete, False when the
             rounds or the time budget ran out first.
+
+        Raises:
+            HTTPStatusError: Mail refused the request. A mailbox that stays
+                locked raises (409) only without a ``deadline``.
         """
-        ends_at = None if deadline is None else time.monotonic() + deadline
-        for _ in range(max_rounds):
+        if deadline is None:
+            return await self._run_initial_sync(mailbox_id, max_rounds, None, lock_wait)
+        try:
+            return await self._run_initial_sync(
+                mailbox_id, max_rounds, time.monotonic() + deadline, lock_wait
+            )
+        except TimeoutException:
+            return False
+        except HTTPStatusError as e:
+            if not is_mailbox_locked_error(e):
+                raise
+            return False
+
+    async def _run_initial_sync(
+        self,
+        mailbox_id: int,
+        max_rounds: int,
+        ends_at: float | None,
+        lock_wait: float,
+    ) -> bool:
+        """The rounds of :meth:`sync_mailbox`, up to *ends_at* if it is set."""
+
+        async def sync_round() -> Response:
             kwargs: dict[str, Any] = {}
             if ends_at is not None:
-                remaining = ends_at - time.monotonic()
-                if remaining <= 0:
+                kwargs["timeout"] = ends_at - time.monotonic()
+            return await self._make_request(
+                "POST",
+                f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
+                json={"init": True},
+                headers=self._API_JSON_HEADERS,
+                **kwargs,
+            )
+
+        for _ in range(max_rounds):
+            if ends_at is not None:
+                lock_wait = ends_at - time.monotonic()
+                if lock_wait <= 0:
                     return False
-                kwargs["timeout"] = remaining
-            try:
-                response = await self._make_request(
-                    "POST",
-                    f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
-                    json={"init": True},
-                    headers=self._API_JSON_HEADERS,
-                    **kwargs,
-                )
-            except TimeoutException:
-                if ends_at is None:
-                    raise
-                return False
+            response = await _wait_while_locked(sync_round, lock_wait)
             if response.status_code != 202:
                 return True
         logger.warning(
@@ -509,7 +628,7 @@ class MailClient(BaseNextcloudClient):
         except TimeoutException:
             return "timed_out"
         except HTTPStatusError as e:
-            if e.response.status_code == 409:
+            if is_mailbox_locked_error(e):
                 return "busy"
             if e.response.status_code in (412, 428):
                 return "not_cached"
@@ -626,6 +745,7 @@ class MailClient(BaseNextcloudClient):
         bcc: list[dict[str, str]] | None,
         in_reply_to: str | None = None,
         ai_generated: bool = False,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Build the request body shared by ``POST /api/outbox`` and ``POST /api/drafts``.
 
@@ -635,6 +755,12 @@ class MailClient(BaseNextcloudClient):
         exist since Mail 4.2.0; earlier versions took a single ``body``.
         ``isAiGenerated`` exists since Mail 5.12.0 and is sent only for drafts
         (``ai_generated``), so the outbox body stays as it was.
+
+        ``attachment_paths`` become ``{"type": "cloud", "fileName": path}``
+        entries, which Mail resolves against the user's own files
+        (``AttachmentService::handleCloudAttachment``). Mail silently drops an
+        entry whose path does not resolve to a readable file, so callers must
+        check the paths first if a missing attachment matters.
         """
         payload: dict[str, Any] = {
             "accountId": account_id,
@@ -656,6 +782,10 @@ class MailClient(BaseNextcloudClient):
             payload["inReplyToMessageId"] = in_reply_to
         if ai_generated:
             payload["isAiGenerated"] = True
+        if attachment_paths:
+            payload["attachments"] = [
+                {"type": "cloud", "fileName": path} for path in attachment_paths
+            ]
         return payload
 
     async def send_message(
@@ -668,6 +798,7 @@ class MailClient(BaseNextcloudClient):
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
         references: str | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Send an email via the Mail 5.x outbox API.
 
@@ -692,6 +823,10 @@ class MailClient(BaseNextcloudClient):
 
         Returns:
             The response dict from the send step.
+
+        Raises:
+            AttachmentsDroppedError: Mail kept fewer attachments than
+                requested. The staged message is discarded and not sent.
         """
         create_data = self._local_message_payload(
             account_id,
@@ -702,6 +837,7 @@ class MailClient(BaseNextcloudClient):
             cc=cc,
             bcc=bcc,
             in_reply_to=references,
+            attachment_paths=attachment_paths,
         )
 
         create_result = await self._api_write("POST", "/outbox", json_data=create_data)
@@ -714,6 +850,12 @@ class MailClient(BaseNextcloudClient):
                 f"Outbox create returned no id; response: {create_result!r}"
             )
 
+        try:
+            self._check_kept_attachments(create_result["data"], attachment_paths)
+        except AttachmentsDroppedError:
+            await self._discard_staged_outbox(outbox_id)
+            raise
+
         send_result = await self._api_write(
             "POST", f"/outbox/{outbox_id}", json_data={}
         )
@@ -725,6 +867,45 @@ class MailClient(BaseNextcloudClient):
             "response": send_result,
         }
 
+    @staticmethod
+    def _check_kept_attachments(
+        staged: dict[str, Any], attachment_paths: list[str] | None
+    ) -> None:
+        """Raise :class:`AttachmentsDroppedError` if Mail kept fewer files.
+
+        *staged* is the ``LocalMessage`` the create call returned
+        (``LocalMessage::jsonSerialize``, which lists its attachments in
+        every Mail version since 4.2). Its ``attachments`` count is compared
+        with the paths requested.
+        """
+        if not attachment_paths:
+            return
+        kept_list = staged.get("attachments")
+        kept = [
+            a.get("fileName") or ""
+            for a in (kept_list if isinstance(kept_list, list) else [])
+            if isinstance(a, dict)
+        ]
+        if len(kept) < len(attachment_paths):
+            raise AttachmentsDroppedError(list(attachment_paths), kept)
+
+    async def _discard_staged_outbox(self, outbox_id: int) -> None:
+        """Best-effort removal of a staged outbox message that must not be sent.
+
+        Uses ``DELETE /index.php/apps/mail/api/outbox/{id}``
+        (``OutboxController::destroy``). Fail-open like
+        :meth:`_discard_staged_draft`: the reason it is discarded is what the
+        caller needs to see, so a cleanup failure is logged, not raised. A
+        message left behind is not sent on its own: the outbox only sends
+        messages with a send time, and this one was staged without one.
+        """
+        try:
+            await self._api_write("DELETE", f"/outbox/{outbox_id}")
+        except (HTTPStatusError, RequestError) as e:
+            logger.warning(
+                "Could not discard staged outbox message %s: %s", outbox_id, e
+            )
+
     async def create_draft(
         self,
         account_id: int,
@@ -734,6 +915,7 @@ class MailClient(BaseNextcloudClient):
         is_html: bool = False,
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Stage a draft in the Mail app's database. Never sends anything.
 
@@ -760,6 +942,8 @@ class MailClient(BaseNextcloudClient):
             is_html: Whether ``body`` contains HTML.
             cc: Optional CC recipients (same format as ``to``).
             bcc: Optional BCC recipients (same format as ``to``).
+            attachment_paths: Optional Nextcloud file paths to attach (see
+                :meth:`send_message`).
 
         Returns:
             The staged ``LocalMessage`` dict (``id``, ``accountId``, ``subject``, ...).
@@ -776,6 +960,7 @@ class MailClient(BaseNextcloudClient):
             cc=cc,
             bcc=bcc,
             ai_generated=True,
+            attachment_paths=attachment_paths,
         )
         result = await self._api_write("POST", "/drafts", json_data=payload)
         draft = result.get("data") if isinstance(result, dict) else None
@@ -828,6 +1013,7 @@ class MailClient(BaseNextcloudClient):
         is_html: bool = False,
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Save a draft to the account's IMAP Drafts mailbox without sending it.
 
@@ -848,11 +1034,17 @@ class MailClient(BaseNextcloudClient):
             is_html: Whether ``body`` contains HTML.
             cc: Optional CC recipients (same format as ``to``).
             bcc: Optional BCC recipients (same format as ``to``).
+            attachment_paths: Optional Nextcloud file paths to attach (see
+                :meth:`send_message`).
 
         Returns:
             ``{"draft", "response"}``: the staged ``LocalMessage`` dict, and the
             move step's response body. The staged record's ``id`` is stale once
             the move succeeds, since Mail deletes the record.
+
+        Raises:
+            AttachmentsDroppedError: Mail kept fewer attachments than
+                requested. The staged draft is discarded, not moved.
         """
         draft = await self.create_draft(
             account_id,
@@ -862,8 +1054,14 @@ class MailClient(BaseNextcloudClient):
             is_html=is_html,
             cc=cc,
             bcc=bcc,
+            attachment_paths=attachment_paths,
         )
         draft_id = draft["id"]
+        try:
+            self._check_kept_attachments(draft, attachment_paths)
+        except AttachmentsDroppedError:
+            await self._discard_staged_draft(draft_id)
+            raise
         try:
             move_result = await self.move_draft_to_imap(draft_id)
         except (HTTPStatusError, RequestError):
@@ -872,17 +1070,19 @@ class MailClient(BaseNextcloudClient):
         return {"draft": draft, "response": move_result}
 
     async def _discard_staged_draft(self, draft_id: int) -> None:
-        """Best-effort removal of a staged draft after its move failed.
+        """Best-effort removal of a staged draft that must not reach IMAP.
 
-        Fail-open on purpose: the move error is what the caller needs to see,
-        so a cleanup failure is logged instead of replacing it. A 404 here
-        usually means the move did complete and only its response was lost.
+        Called after the move failed, or before it when Mail dropped an
+        attachment. Fail-open on purpose: the original error is what the caller
+        needs to see, so a cleanup failure is logged instead of replacing it. A
+        404 after a failed move usually means the move did complete and only
+        its response was lost.
         """
         try:
             await self.delete_local_draft(draft_id)
         except (HTTPStatusError, RequestError) as e:
             logger.warning(
-                "Could not discard staged mail draft %s after a failed move: %s",
+                "Could not discard staged mail draft %s: %s",
                 draft_id,
                 e,
             )
@@ -987,12 +1187,37 @@ class MailClient(BaseNextcloudClient):
             json_data={"destFolderId": destination_mailbox_id},
         )
 
+    async def get_message_location(self, message_id: int) -> dict[str, int | None]:
+        """Look up which account and mailbox a message is cached in.
+
+        Uses ``GET /index.php/apps/mail/api/messages/{id}/body``. The OCS
+        route :meth:`get_message` uses does not return ``mailboxId`` or
+        ``accountId``; this one does (Mail 5.13 and 6.x). An unknown id
+        raises ``HTTPStatusError`` (the Mail app answers 403).
+
+        Args:
+            message_id: The message database ID.
+
+        Returns:
+            ``{"account_id": ..., "mailbox_id": ...}``; a value is ``None``
+            when the response leaves it out.
+        """
+        data = await self._api_get(f"/messages/{message_id}/body")
+        if not isinstance(data, dict):
+            data = {}
+        return {
+            "account_id": data.get("accountId"),
+            "mailbox_id": data.get("mailboxId"),
+        }
+
     async def delete_message(self, message_id: int) -> None:
         """Delete a message.
 
         Uses ``DELETE /index.php/apps/mail/api/messages/{id}``. The Mail app
         moves it to the account's trash mailbox, or expunges it outright when
-        the message is already in trash.
+        the message is already in trash. A ``DELETE`` on a message in Trash
+        therefore destroys it for good; on Mail 6.x the id stays valid after
+        the first trashing, so a repeated call expunges.
 
         Args:
             message_id: The message database ID.

@@ -132,3 +132,43 @@ async def test_user_info_html_escapes_username_exactly_once(mocker):
     assert "&amp;#x27;" not in body
     assert "&amp;amp;" not in body
     assert "<Co>" not in body
+
+
+async def test_processing_status_uses_configured_vector_store(mocker):
+    """The user-info status fragment counts through the selected store backend."""
+    from nextcloud_mcp_server.auth.userinfo_routes import _get_processing_status
+
+    settings = Mock(vector_sync_enabled=True, ingest_queue="memory")
+    mocker.patch(
+        "nextcloud_mcp_server.auth.userinfo_routes.get_settings", return_value=settings
+    )
+    pending = mocker.patch(
+        "nextcloud_mcp_server.vector.ingest_status.get_ingest_pending",
+        new_callable=AsyncMock,
+        return_value=Mock(pending=2),
+    )
+    store = Mock()
+    get_store = mocker.patch(
+        "nextcloud_mcp_server.vector.store.factory.get_vector_store",
+        new_callable=AsyncMock,
+        return_value=store,
+    )
+    count = mocker.patch(
+        "nextcloud_mcp_server.vector.status_counts.count_indexed",
+        new_callable=AsyncMock,
+        return_value=(3, 7),
+    )
+    request = Mock()
+    request.app.state = Mock(spec=[])
+
+    result = await _get_processing_status(request)
+
+    assert result == {
+        "indexed_documents": 3,
+        "indexed_chunks": 7,
+        "pending_count": 2,
+        "status": "syncing",
+    }
+    pending.assert_awaited_once()
+    get_store.assert_awaited_once_with()
+    count.assert_awaited_once_with(store)

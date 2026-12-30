@@ -6,6 +6,8 @@ import uuid
 import pytest
 from httpx2 import HTTPStatusError
 from mcp import ClientSession
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS
 from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
@@ -145,16 +147,15 @@ async def test_deck_board_operations_error_handling_mcp(nc_mcp_client: ClientSes
 
     # Test read non-existent board via MCP resource
     logger.info("Testing read non-existent board via MCP resource: %s", non_existent_id)
-    try:
-        read_result = await nc_mcp_client.read_resource(
-            f"nc://Deck/boards/{non_existent_id}"
-        )
-        # If no error is thrown, check if the result indicates an error
-        assert len(read_result.contents) == 0, (
-            "Expected empty content for non-existent board"
-        )
-    except Exception as e:
-        logger.info("Read non-existent board correctly failed via MCP resource: %s", e)
+    # Deck answers 403 for a board that does not exist; the resource maps
+    # both 403 and 404 to Invalid Params (-32602).
+    with pytest.raises(MCPError) as exc_info:
+        await nc_mcp_client.read_resource(f"nc://Deck/boards/{non_existent_id}")
+    assert exc_info.value.code == INVALID_PARAMS, exc_info.value
+    assert (
+        exc_info.value.message
+        == f"Deck board {non_existent_id} not found or not accessible"
+    )
 
 
 async def test_deck_board_creation_validation_mcp(nc_mcp_client: ClientSession):
@@ -856,6 +857,36 @@ async def test_deck_update_card_empty_done_marks_not_done_mcp(
     assert {lbl.id for lbl in reopened.labels or []} == {label.id}
 
 
+async def test_deck_single_stack_tools_filter_by_label_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    """``label=`` finds labelled cards through deck_get_cards and deck_get_stack.
+
+    Deck's single-stack endpoint returns cards without labels, so these tools
+    read the board-level listing instead (issue #2291).
+    """
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    title = f"Label {uuid.uuid4().hex[:6]}"
+    label = await nc_client.deck.create_label(board_id, title, "AA0000")
+    await nc_client.deck.assign_label_to_card(board_id, stack_id, card_id, label.id)
+    args = {"board_id": board_id, "stack_id": stack_id, "label": title}
+
+    for tool in ("deck_get_cards", "deck_get_stack"):
+        result = await nc_mcp_client.call_tool(tool, args)
+        assert result.is_error is False, f"{tool} failed: {result.content}"
+        cards = json.loads(result.content[0].text)["cards"]
+        rows = [c for c in cards if c["id"] == card_id]
+        assert len(rows) == 1, f"{tool} did not find the labelled card: {cards}"
+        assert title in rows[0]["labels"]
+
+
 async def test_deck_update_card_title_only_keeps_done_mcp(
     nc_mcp_client: ClientSession,
     nc_client: NextcloudClient,
@@ -1014,3 +1045,55 @@ async def test_deck_board_shared_with_deleted_user_mcp(
             assert board.id in [b["id"] for b in boards]
     finally:
         await nc_client.deck.delete_board(board.id)
+
+
+async def test_deck_get_cards_by_due_date_lists_open_overdue_cards_mcp(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient
+):
+    """The default call (due before now) returns the open overdue cards of
+    every board in one call, with board and column titles; cards due later
+    and done overdue cards are left out (Deck card #2749)."""
+    suffix = uuid.uuid4().hex[:8]
+    # Due long ago, so these cards sort ahead of any other test's overdue
+    # cards and fit within the default limit.
+    overdue = ["2001-02-03T10:00:00Z", "2001-02-04T10:00:00Z"]
+    boards = []
+    expected: dict[int, tuple[str, str]] = {}
+    try:
+        for index, due in enumerate(overdue):
+            board = await nc_client.deck.create_board(
+                f"Due Test Board {index} {suffix}", "00AA00"
+            )
+            boards.append(board)
+            stack = await nc_client.deck.create_stack(board.id, f"Column {index}", 1)
+            late = await nc_client.deck.create_card(
+                board.id, stack.id, f"Overdue {index} {suffix}", duedate=due
+            )
+            expected[late.id] = (board.title, stack.title)
+            await nc_client.deck.create_card(
+                board.id, stack.id, f"Later {index}", duedate="2099-01-01T10:00:00Z"
+            )
+            if index == 0:
+                done = await nc_client.deck.create_card(
+                    board.id, stack.id, f"Done {suffix}", duedate=due
+                )
+                await nc_client.deck.update_card(
+                    board.id, stack.id, done.id, done="2001-02-05T10:00:00Z"
+                )
+
+        result = await nc_mcp_client.call_tool("deck_get_cards_by_due_date", {})
+        assert result.is_error is False, f"due-date call failed: {result.content}"
+        payload = json.loads(result.content[0].text)
+
+        board_ids = {b.id for b in boards}
+        ours = [c for c in payload["cards"] if c["boardId"] in board_ids]
+        assert {c["id"] for c in ours} == set(expected)
+        for card in ours:
+            assert (card["boardTitle"], card["stackTitle"]) == expected[card["id"]]
+            assert card["overdue"] is True
+        # Earliest due first: board 0's card is due a day before board 1's.
+        assert [c["boardId"] for c in ours] == [b.id for b in boards]
+        assert payload["omitted"] == payload["total"] - payload["returned"]
+    finally:
+        for board in boards:
+            await nc_client.deck.delete_board(board.id)

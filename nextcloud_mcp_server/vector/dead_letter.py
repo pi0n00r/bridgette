@@ -57,13 +57,17 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from qdrant_client import models
-from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
-
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store import (
+    ChunkRecord,
+    Eq,
+    Filter,
+    SparseVector,
+    all_of,
+)
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
@@ -80,6 +84,23 @@ DEAD_LETTER_KEY = "dead_letter"
 
 # Consecutive-failure counter carried on the marker (GH #1345).
 ATTEMPTS_KEY = "attempts"
+
+# Revision of the parse that wrote a terminal marker (Deck #2723). Bumped when a
+# parse change can turn an ``error``/``oom`` dead letter into a success: from
+# revision 1 every parse runs in a new process (a memory failure no longer
+# carries over to the next document) and a MuPDF allocation failure is reported
+# as ``oom``. A terminal ``error``/``oom`` marker written by an older parse
+# (``parse_rev`` missing or lower) no longer holds, so the scanner tries that
+# document once more; the next ``mark_dead_letter`` overwrites the marker in
+# place with the current revision, or ``clear_dead_letter`` removes it on
+# success. Bumping it re-drives those reasons only: unlike a ``tiers_sig``
+# change, it leaves every other dead letter parked.
+PARSE_REV_KEY = "parse_rev"
+PARSE_REV = 1
+# The parse failure reasons a parse revision can fix. Others (``timeout``,
+# ``oversize``, ``unsupported_type``, ``worker_died``, index failures, ...) are
+# not re-driven by a revision bump.
+_PARSE_REV_REASONS = frozenset({"error", "oom"})
 
 
 def _generate_dead_letter_id(doc_type: str, doc_id: str) -> str:
@@ -107,13 +128,11 @@ def _dead_letter_filter(doc_id: str, doc_type: str) -> Filter:
     ``qdrant_client._PAYLOAD_INDEX_FIELDS``) — without it this scroll 400s and
     ``is_dead_lettered`` fail-opens, re-queuing the document forever.
     """
-    return Filter(
-        must=[
-            FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-            FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-            FieldCondition(key="is_placeholder", match=MatchValue(value=True)),
-            FieldCondition(key=DEAD_LETTER_KEY, match=MatchValue(value=True)),
-        ]
+    return all_of(
+        Eq("doc_id", doc_id),
+        Eq("doc_type", doc_type),
+        Eq("is_placeholder", True),
+        Eq(DEAD_LETTER_KEY, True),
     )
 
 
@@ -128,11 +147,11 @@ async def _upsert_marker(
     attempts: int,
     file_path: str | None,
     image_skipped_reason: str | None = None,
+    parse_rev: int | None = None,
 ) -> None:
     """Write the (soft or terminal) marker point. Fail-safe: never raises."""
     try:
-        qdrant_client = await get_qdrant_client()
-        settings = get_settings()
+        store = await get_vector_store()
         # Match the collection's dense slot, which is always sized from the
         # embedding provider (mirrors placeholder.py / collection creation).
         dimension = get_provider().get_dimension()
@@ -152,20 +171,16 @@ async def _upsert_marker(
             payload["file_path"] = file_path
         if image_skipped_reason is not None:
             payload[payload_keys.IMAGE_SKIPPED_REASON] = image_skipped_reason
+        if parse_rev is not None:
+            payload[PARSE_REV_KEY] = parse_rev
 
-        point = PointStruct(
+        marker = ChunkRecord(
             id=_generate_dead_letter_id(doc_type, doc_id),
-            vector={
-                "dense": [0.0] * dimension,
-                "sparse": models.SparseVector(indices=[], values=[]),
-            },
             payload=payload,
+            dense=(0.0,) * dimension,
+            sparse=SparseVector((), ()),
         )
-        await qdrant_client.upsert(
-            collection_name=settings.get_collection_name(),
-            points=[point],
-            wait=True,
-        )
+        await store.upsert_chunks([marker])
     except Exception as e:
         logger.warning(
             "Failed to write dead-letter marker for %s_%s: %s", doc_type, doc_id, e
@@ -207,6 +222,7 @@ async def mark_dead_letter(
         attempts=1,
         file_path=file_path,
         image_skipped_reason=image_skipped_reason,
+        parse_rev=PARSE_REV,
     )
     logger.info(
         "Dead-lettered %s_%s (reason=%s, etag=%s)",
@@ -288,16 +304,11 @@ async def record_index_failure(
 
     previous = 0
     try:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         # Fetch by deterministic point ID rather than via ``_dead_letter_filter``:
         # that filter matches terminal markers only, and a lookup by ID needs no
         # payload index at all.
-        points = await qdrant_client.retrieve(
-            collection_name=settings.get_collection_name(),
-            ids=[_generate_dead_letter_id(doc_type, doc_id)],
-            with_payload=True,
-            with_vectors=False,
-        )
+        points = await store.get_chunks([_generate_dead_letter_id(doc_type, doc_id)])
         if points:
             payload = dict(points[0].payload or {})
             if payload.get("etag") == etag and payload.get("tiers_sig") == tiers_sig:
@@ -371,15 +382,11 @@ async def is_dead_lettered(
         payload = snapshot.dead_letters.get(doc_id)
     else:
         try:
-            qdrant_client = await get_qdrant_client()
-            settings = get_settings()
-            points, _ = await qdrant_client.scroll(
-                collection_name=settings.get_collection_name(),
-                scroll_filter=_dead_letter_filter(doc_id, doc_type),
-                limit=1,
-                with_payload=True,
-                with_vectors=False,
+            store = await get_vector_store()
+            page = await store.list_chunks(
+                _dead_letter_filter(doc_id, doc_type), limit=1
             )
+            points = page.chunks
         except Exception as e:
             logger.warning(
                 "Dead-letter lookup failed for %s_%s (%s); processing normally",
@@ -391,7 +398,25 @@ async def is_dead_lettered(
         payload = (points[0].payload or {}) if points else None
     if payload is None:
         return False
+    if _stale_parse_rev(payload):
+        return False
     return payload.get("etag") == etag and payload.get("tiers_sig") == tiers_sig
+
+
+def _stale_parse_rev(payload: dict[str, Any]) -> bool:
+    """Whether a terminal marker predates the current parse (see ``PARSE_REV``).
+
+    Only ``error``/``oom`` markers go stale. Such a marker still sits in Qdrant
+    with ``dead_letter=True`` until it is rewritten, so the dead-lettered gauge
+    (``metrics_publisher.count_dead_lettered``) keeps counting it until the
+    document's retry overwrites or clears it. That lag is accepted: the gauge
+    filters on ``dead_letter`` alone, and checking ``parse_rev`` there would need
+    a new payload index for a one-off drain.
+    """
+    if payload.get("reason") not in _PARSE_REV_REASONS:
+        return False
+    rev = payload.get(PARSE_REV_KEY)
+    return not isinstance(rev, int) or rev < PARSE_REV
 
 
 async def clear_dead_letter(doc_id: str, doc_type: str) -> None:
@@ -408,14 +433,8 @@ async def clear_dead_letter(doc_id: str, doc_type: str) -> None:
     path that calls it.
     """
     try:
-        qdrant_client = await get_qdrant_client()
-        settings = get_settings()
-        await qdrant_client.delete(
-            collection_name=settings.get_collection_name(),
-            points_selector=models.PointIdsList(
-                points=[_generate_dead_letter_id(doc_type, doc_id)]
-            ),
-        )
+        store = await get_vector_store()
+        await store.delete_chunks([_generate_dead_letter_id(doc_type, doc_id)])
         logger.debug("Cleared dead-letter marker for %s_%s", doc_type, doc_id)
     except Exception as e:
         logger.warning(

@@ -64,12 +64,12 @@ ARG PLUGINS=""
 # setup.py cannot execute at image-build time (docker:S8541). The Uvicorn
 # fork is the deliberate exception. Workspace packages are installed only after
 # their source is copied; Uvicorn is installed explicitly after the locked sync.
-RUN uv sync --locked --no-dev --no-install-project --no-install-workspace --no-install-package uvicorn --no-build --no-cache --extra semantic --extra postgres --extra observability \
+RUN uv sync --locked --no-dev --no-install-project --no-install-workspace --no-install-package uvicorn --no-build --no-cache --extra semantic --extra postgres --extra observability --extra lance \
     $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 COPY . .
 
-RUN uv sync --locked --no-dev --no-editable --no-install-package uvicorn --no-cache --extra semantic --extra postgres --extra observability \
+RUN uv sync --locked --no-dev --no-editable --no-install-package uvicorn --no-cache --extra semantic --extra postgres --extra observability --extra lance \
     $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done) \
     && uv pip install --python /opt/venv/bin/python --no-deps "uvicorn @ git+https://github.com/pi0n00r/uvicorn.git"
 

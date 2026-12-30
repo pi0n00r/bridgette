@@ -16,6 +16,7 @@ from nextcloud_mcp_server.search import bm25_hybrid
 from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
 from nextcloud_mcp_server.search.bm25_hybrid import BM25HybridSearchAlgorithm
 from nextcloud_mcp_server.vector import payload_keys
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -89,9 +90,9 @@ async def env(monkeypatch):
     for name, value in {
         "get_provider": lambda: provider,
         "get_bm25_service": AsyncMock(return_value=bm25),
-        "get_qdrant_client": AsyncMock(return_value=client),
+        "get_vector_store": AsyncMock(return_value=QdrantVectorStore(client, "c")),
         "get_settings": lambda: settings,
-        "image_vector_ready": lambda: True,
+        "image_search_ready": lambda: True,
         "record_image_search": record,
     }.items():
         monkeypatch.setattr(bm25_hybrid, name, value)
@@ -161,7 +162,7 @@ async def test_dense_failure_cancels_the_image_embedding(env):
 
 async def test_off_when_the_collection_has_no_image_vector(env, monkeypatch):
     provider, _ = env
-    monkeypatch.setattr(bm25_hybrid, "image_vector_ready", lambda: False)
+    monkeypatch.setattr(bm25_hybrid, "image_search_ready", lambda: False)
     results = await BM25HybridSearchAlgorithm().search("q", "alice")
     assert _ids(results) == {"1": None}
     provider.embed_for_image_space.assert_not_awaited()
@@ -204,7 +205,7 @@ async def test_an_image_hit_converts_to_the_public_model(env):
 async def test_a_file_with_text_and_image_returns_both_hits(env):
     """Dedup keys on chunk offsets; the image point has none, so it can't
     collapse into the same file's chunk-0 text hit."""
-    client = await bm25_hybrid.get_qdrant_client()
+    client = (await bm25_hybrid.get_vector_store()).client
     await client.upsert(
         "c",
         [

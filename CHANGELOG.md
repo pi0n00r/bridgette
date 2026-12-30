@@ -5,6 +5,294 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.300.1 (2026-12-30)
+
+### Fix
+
+- **deck**: read the board-level listing so single-stack tools see labels
+
+## v0.300.0 (2026-12-30)
+
+### Feat
+
+- **vector**: GET /internal/vector-store/status and vector_backend on usage events
+
+### Fix
+
+- **vector**: import the store factory lazily in the status endpoint
+
+## v0.299.0 (2026-12-30)
+
+### Feat
+
+- **vector**: daily Lance maintenance (compaction, index updates, version cleanup)
+
+### Fix
+
+- **vector**: one cut-off for version rows and cleanup; abandon a hanging metric read
+
+## v0.298.1 (2026-12-30)
+
+### Fix
+
+- **vector**: ensure_ready probes the collection with get_collection
+
+### Refactor
+
+- **vector**: move the Qdrant client factory into the store, counts and billing on the protocol
+
+## v0.298.0 (2026-12-30)
+
+### Feat
+
+- **vector**: build-index opens a postgres table through the commit store
+- **vector**: Postgres commit store for Lance (LANCE_COMMIT=postgres)
+
+### Fix
+
+- **vector**: harden the Lance commit store after review
+- **vector**: auto follows only a known recorded commit method
+
+### Refactor
+
+- **vector**: type the commit store's transaction as a Generator
+
+## v0.297.0 (2026-12-30)
+
+### Feat
+
+- **lance**: store the whole payload except excerpt and fetch hits by row id
+
+## v0.296.0 (2026-12-30)
+
+### Feat
+
+- **lance**: vector-store build-index command; server indexes only empty tables
+
+### Fix
+
+- **lance**: the text-index conflict message claims no attempt count
+
+## v0.295.0 (2026-12-30)
+
+### Feat
+
+- **lance**: repeat a filter group when another commit landed in between
+- **lance**: commit adjacent filter-selected payload updates as one group
+- **lance**: never replay a read-derived payload update after a conflict
+
+### Perf
+
+- **lance**: read a filter-selected group with one scan
+
+## v0.294.0 (2026-12-30)
+
+### Feat
+
+- **lance**: search without IS NOT NULL, ordered preload, auto index defaults
+
+## v0.293.0 (2026-12-29)
+
+### Feat
+
+- **vector**: write scanner placeholders in groups
+
+### Fix
+
+- **vector**: raise a failed send of a timed placeholder group from the scan
+- **vector**: raise a failed timed placeholder write, not a cancellation
+
+## v0.292.0 (2026-12-29)
+
+### Feat
+
+- **lance**: batch store writes through one caller-driven writer
+
+### Fix
+
+- **lance**: never strand a batch on a BaseException or a cancelled write
+
+## v0.291.0 (2026-12-29)
+
+### Feat
+
+- **vector**: write many documents' placeholders with one upsert
+- **vector**: primary key on Lance ids and rows per upsert from the store
+
+## v0.290.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- POST /api/v1/search and /api/v1/vector-viz/search return
+428 "Provisioning required" for a user with no stored app password. They
+used to return unverified results.
+
+### Fix
+
+- **api**: refuse index search for users without an app password
+- **api**: check live access before serving indexed chunk text
+
+## v0.289.0 (2026-12-29)
+
+### Feat
+
+- **vector**: run a full-text node under the top-level And as one Lance query
+- **observability**: store-neutral vector store commit and search metrics
+- **vector**: preload Lance indexes at start with a time limit
+- **vector**: conditional-write probe for s3:// Lance tables, MinIO test service
+- **vector**: S3 settings, missing-table rule, shared Lance session, bounded list
+
+### Fix
+
+- **vector**: do not preload the Lance indexes in the ingest worker
+- **vector**: open the Lance store at startup, gate readiness on its preload
+- **vector**: keep Lance settings helpers outside the vector package
+
+## v0.288.0 (2026-12-29)
+
+### Feat
+
+- **search**: image ranking only on stores that search images
+- **vector**: Lance vector store on a local folder (ADR-047)
+
+### Fix
+
+- **vector**: null-safe Not, lock only writes, later update wins in Lance
+- **vector**: anyio in the Lance store; one store for concurrent first calls
+- **vector**: type fixes; test a concurrent rewrite and payload update
+
+## v0.287.0 (2026-12-29)
+
+### Feat
+
+- **deck**: add deck_get_cards_by_due_date across all boards
+
+### Fix
+
+- **deck**: measure the due-date size budget in UTF-8 bytes
+
+## v0.286.1 (2026-12-29)
+
+### Refactor
+
+- **errors**: use standard MCP error codes instead of -1
+
+## v0.286.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- resource reads (nc://Notes/{note_id}, the note attachment
+resource, nc://Cookbook/{recipe_id}) now fail with JSON-RPC code -32602 when
+the target does not exist and -32603 for other failures, instead of -1. A
+Deck resource read that Deck refuses with 403 (or 404) now fails with
+-32602 instead of a generic -32603. Clients that match on -1 must adapt.
+
+### Fix
+
+- **auth**: stop using legacy -32001 for a token without a subject
+- **resources**: return MCP error codes from resource reads instead of -1
+
+## v0.285.0 (2026-12-29)
+
+### Feat
+
+- **vector**: batch the scan's payload changes through the buffer
+- **vector**: add the scan payload buffer
+- **vector**: add delete_chunks and move eviction, purge, dead letters and payload backfill onto the store
+
+### Fix
+
+- **vector**: keep buffered updates when a flush is cancelled mid-write
+- **admin**: report the batched payload backfill as a whole
+
+### Refactor
+
+- **vector**: annotate _placeholder_selection's return type
+- **vector**: move scanner onto the store protocol
+- **vector**: move processor onto the store protocol
+- **vector**: move placeholder onto the store protocol
+- **vector**: move sharing_state onto the store protocol
+
+## v0.284.1 (2026-12-29)
+
+### Fix
+
+- **auth**: let only one client claim an unbound refresh token
+- **activity**: do not start tracking from a page of one activity
+
+## v0.284.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- the OAuth proxy's refresh_token grant (POST /oauth/token)
+now requires a client_id and answers 400 invalid_request without one. A
+client that dynamic registration issued a secret must send it on the
+authorization_code and refresh_token grants, or gets 401 invalid_client. A
+refresh token issued before this version must be used within 30 days of the
+upgrade; after that it gets 400 invalid_grant and the user signs in again.
+
+### Fix
+
+- **auth**: hold a claimed refresh grant to the secret sent with the claim
+- **auth**: check who holds a refresh grant again when it is rotated
+- **auth**: revoke an AS-proxy refresh grant when a rotated token is reused
+- **auth**: authenticate confidential clients at the AS-proxy token endpoint
+- **auth**: stop accepting refresh tokens of unknown origin after 30 days
+- **auth**: bind AS-proxy refresh tokens to the client they were issued to
+- **mail**: do not wait for a locked mailbox in search and indexing
+- **mail**: wait for a mailbox that another sync has locked
+
+## v0.283.0 (2026-12-29)
+
+### Feat
+
+- **mail**: attach Nextcloud files when sending or drafting a message
+
+### Fix
+
+- **mail**: refuse to send or save when Mail drops an attachment
+
+## v0.282.1 (2026-12-28)
+
+### Fix
+
+- **parse**: report MuPDF allocation failures as oom, parse one-shot, re-drive old dead letters
+
+## v0.282.0 (2026-12-28)
+
+### Feat
+
+- **vector**: neutral store factory, search_exact cursor, fields and hidden markers
+
+### Refactor
+
+- **server,api**: count the vector sync status through the store
+- **search**: read chunk context through the store; keep the viewer off core installs
+- **apps**: read the document viewer's chunk pages through the store
+- **search**: run hybrid and keyword search through the store protocol
+- **search**: move filters, dense and exact search onto the store protocol
+
+## v0.281.0 (2026-12-28)
+
+### BREAKING CHANGE
+
+- nc_mail_delete_message no longer expunges a message that
+is already in Trash. Pass permanent=True to delete it for good.
+
+### Feat
+
+- **mail**: guard nc_mail_delete_message against accidental expunge
+
+### Fix
+
+- **ci**: stop GreenMail provisioning failures from skipping the mail tests
+
+## v0.280.0 (2026-12-28)
+
+### Feat
+
+- **vector**: add the VectorStore protocol and the Qdrant store (ADR-047)
+
 ## v0.279.3 (2026-12-26)
 
 ### Fix

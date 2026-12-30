@@ -3,11 +3,13 @@ from typing import Any, Callable, NoReturn
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.models.cookbook import (
     Category,
     CookbookConfig,
@@ -66,7 +68,10 @@ def _raise_recipe_error(
     nothing but the status they match -- keep it a chain if a case ever needs
     real logic.
     """
-    raise MCPError(code=-1, message=by_status.get(exc.response.status_code, fallback))
+    raise MCPError(
+        code=error_code_for_status(exc.response.status_code),
+        message=by_status.get(exc.response.status_code, fallback),
+    )
 
 
 @require_scopes("cookbook.write")
@@ -90,28 +95,28 @@ async def nc_cookbook_import_recipe(url: str, ctx: Context) -> ImportRecipeRespo
             str(e) or f"{type(e).__name__}: {getattr(e, '__cause__', 'unknown cause')}"
         )
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Network error importing recipe from {url}: {error_detail}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 400:
             raise MCPError(
-                code=-1,
+                code=INVALID_PARAMS,
                 message=f"Invalid URL or missing 'url' field: {url}",
             )
         elif e.response.status_code == 409:
             raise MCPError(
-                code=-1,
+                code=INVALID_PARAMS,
                 message="A recipe with this name already exists. Import aborted.",
             )
         elif e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to import recipes",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to import recipe from {url}: server error ({e.response.status_code})",
             )
 
@@ -128,12 +133,12 @@ async def nc_cookbook_list_recipes(ctx: Context) -> ListRecipesResponse:
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to list recipes",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to list recipes: server error ({e.response.status_code})",
             )
 
@@ -148,12 +153,14 @@ async def nc_cookbook_get_recipe(recipe_id: int, ctx: Context) -> Recipe:
         return Recipe(**recipe_data)
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message=f"Recipe {recipe_id} not found")
+            raise MCPError(code=INVALID_PARAMS, message=f"Recipe {recipe_id} not found")
         elif e.response.status_code == 403:
-            raise MCPError(code=-1, message=f"Access denied to recipe {recipe_id}")
+            raise MCPError(
+                code=INTERNAL_ERROR, message=f"Access denied to recipe {recipe_id}"
+            )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to retrieve recipe {recipe_id}: {e.response.reason_phrase}",
             )
 
@@ -299,15 +306,15 @@ async def nc_cookbook_delete_recipe(
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message=f"Recipe {recipe_id} not found")
+            raise MCPError(code=INVALID_PARAMS, message=f"Recipe {recipe_id} not found")
         elif e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Access denied: insufficient permissions to delete recipe {recipe_id}",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to delete recipe {recipe_id}: server error ({e.response.status_code})",
             )
 
@@ -326,17 +333,17 @@ async def nc_cookbook_search_recipes(query: str, ctx: Context) -> SearchRecipesR
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to search recipes",
             )
         elif e.response.status_code == 500:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Search failed: server error",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Search failed: server error ({e.response.status_code})",
             )
 
@@ -355,12 +362,12 @@ async def nc_cookbook_list_categories(ctx: Context) -> ListCategoriesResponse:
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to list categories",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to list categories: server error ({e.response.status_code})",
             )
 
@@ -381,17 +388,17 @@ async def nc_cookbook_get_recipes_in_category(
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to access recipes",
             )
         elif e.response.status_code == 500:
             raise MCPError(
-                code=-1,
+                code=INVALID_PARAMS,
                 message=f"Could not find category '{category}'",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to get recipes in category: server error ({e.response.status_code})",
             )
 
@@ -408,12 +415,12 @@ async def nc_cookbook_list_keywords(ctx: Context) -> ListKeywordsResponse:
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to list keywords",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to list keywords: server error ({e.response.status_code})",
             )
 
@@ -432,17 +439,17 @@ async def nc_cookbook_get_recipes_with_keywords(
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to access recipes",
             )
         elif e.response.status_code == 500:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Failed to get recipes with keywords: server error",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to get recipes with keywords: server error ({e.response.status_code})",
             )
 
@@ -477,12 +484,12 @@ async def nc_cookbook_set_config(
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to set configuration",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to set configuration: server error ({e.response.status_code})",
             )
 
@@ -500,12 +507,12 @@ async def nc_cookbook_reindex(ctx: Context) -> ReindexResponse:
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to reindex",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to reindex: server error ({e.response.status_code})",
             )
 
@@ -540,14 +547,13 @@ def configure_cookbook_tools(mcp: MCPServer):
             return Recipe(**recipe_data)
         except HTTPStatusError as e:
             if e.response.status_code == 404:
-                raise MCPError(code=-1, message=f"Recipe {recipe_id} not found")
+                raise ResourceNotFoundError(f"Recipe {recipe_id} not found") from None
             elif e.response.status_code == 403:
-                raise MCPError(code=-1, message=f"Access denied to recipe {recipe_id}")
+                raise ResourceError(f"Access denied to recipe {recipe_id}") from None
             else:
-                raise MCPError(
-                    code=-1,
-                    message=f"Failed to retrieve recipe {recipe_id}: {e.response.reason_phrase}",
-                )
+                raise ResourceError(
+                    f"Failed to retrieve recipe {recipe_id}: {e.response.reason_phrase}"
+                ) from None
 
     mcp.tool(
         title="Import Recipe from URL",

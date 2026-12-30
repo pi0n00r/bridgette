@@ -21,7 +21,7 @@ and managing message state (flags, tags, move, delete).
 | `nc_mail_create_tag` | Create a tag, or look up an existing one by name |
 | `nc_mail_set_tag` / `nc_mail_remove_tag` | Add / remove a tag on a message |
 | `nc_mail_move_message` | Move a message to another mailbox |
-| `nc_mail_delete_message` | Move a message to trash (or expunge it if already there) |
+| `nc_mail_delete_message` | Move a message to Trash; `permanent=true` deletes a message already in Trash for good |
 
 ### Scopes
 
@@ -36,6 +36,35 @@ The scopes are independent: none implies another. In particular `mail.draft`
 does not grant sending, and `mail.send` does not grant saving drafts. Granting
 `mail.read` + `mail.draft` while withholding `mail.send` lets an agent read mail
 and prepare replies that a person reviews and sends.
+
+### Moving and deleting
+
+`nc_mail_delete_message` never sends a `DELETE` for a message outside Trash.
+It first looks up the message's mailbox (`GET /api/messages/{id}/body`) and the
+account's `trashMailboxId` (`GET /api/accounts`), then:
+
+| Where the message is | `permanent` | What happens |
+|----------------------|-------------|--------------|
+| Not in Trash | either | Moved to Trash with the move route, which never expunges |
+| In Trash | `false` (default) | Refused: already in Trash, nothing changed |
+| In Trash | `true` | `DELETE`, which expunges it for good |
+| Mailbox or trash mailbox unknown | either | Refused, nothing changed; the error names what is missing |
+| Unknown id (403/404) | either | The usual "Failed deleting message" error |
+
+Trash is the account's `trashMailboxId`, not a mailbox named "Trash". An
+account without a trash mailbox cannot delete through this tool. Pass
+`permanent=true` only when the user asked for a permanent delete.
+
+Message ids after a move or delete depend on the Mail version:
+
+- **Mail 5.x** drops the cached row and re-caches the message under a new id.
+  The old id is stale, and a retry fails (403).
+- **Mail 6.x** updates the row in place, so the id stays valid. A repeated
+  move is accepted, and a repeated delete finds the message in Trash and is
+  refused unless `permanent=true`.
+
+Do not rely on a retry failing. If an id fails after a move, re-list the
+destination mailbox to find the message.
 
 ### Recipients
 
@@ -53,6 +82,33 @@ list encoded twice fails argument validation with an error naming the
 parameter, before any request reaches the Mail app. Surrounding spaces are
 stripped from addresses. `nc_mail_send_message` needs at least one recipient
 across `to`, `cc` and `bcc`, so a Bcc-only message is fine.
+
+### Attachments
+
+`nc_mail_send_message` and `nc_mail_save_draft` take an optional
+`attachments` list of paths to files in the user's Nextcloud
+(`["/Documents/invoice.pdf"]`, at most 20). They are passed to the Mail app as
+its `cloud` attachment type, and Mail copies each file into the message.
+
+Mail drops a `cloud` attachment it cannot use and still sends the message,
+raising no error: the file is missing, sits in a share with download disabled,
+or Mail could not store its copy. Two checks keep that from passing silently:
+
+1. **Before anything is staged**, every path goes through the same guard as the
+   file tools: the file must exist, must not be a folder, and must not be
+   hidden by `EXCLUDED_TAGS`/`ALLOWED_TAGS`. This gives a clear error per path.
+2. **After Mail stages the message**, the attachments it reports keeping are
+   counted against the paths requested. If any is missing (for example a
+   view-only share, which the first check cannot see, or a file deleted in
+   between), the staged message or draft is deleted and the call fails.
+
+Either way, nothing is sent or saved when an attachment is refused. Attaching
+reads the files, so a call with attachments also needs `files.read`; a call
+without them still needs only `mail.send` or `mail.draft`.
+
+Cost: one PROPFIND per path, plus building the tag policy once per call. With
+no tag list set that is free; with `EXCLUDED_TAGS` or `ALLOWED_TAGS` set it
+costs a few requests per configured tag, however many files are attached.
 
 ### Saving drafts
 
@@ -201,6 +257,18 @@ does not finish in time, the tool fails with an error that says so and names
 loaded, so a retry continues where the last one stopped. Mail also counts the
 sync as use of the app, which keeps its background sync of the account at the
 15-minute interval.
+
+Mail refuses to list a mailbox (HTTP 409) while a sync holds it: its own
+background job, the web UI, or an earlier call that answered `timed_out` and
+whose sync is still running. The tool retries for up to 5 seconds, or 120 with
+`force_sync=true`, and then fails with an error that says the mailbox is busy.
+
+These limits apply to each step, not to the whole call. A mailbox Mail has
+never cached takes three: reading it, loading it and reading it again. If each
+one meets a lock, the call can take about 15 seconds, or 6 minutes with
+`force_sync=true`. Semantic search and its indexer do not wait: search keeps
+the results of a locked mailbox unverified, and the indexer lists it again on
+its next scan.
 
 ### Filtering messages
 

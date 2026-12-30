@@ -318,7 +318,11 @@ async def test_verify_mail_batches_one_list_per_mailbox(mocker):
     # it must be the *same* window the scanner indexes (same limit, same
     # singleton view), or the verifier evicts messages the scanner just indexed.
     list_messages.assert_awaited_once_with(
-        10, limit=MAIL_SCAN_MAX_PER_MAILBOX, search_filter=None, view="singleton"
+        10,
+        limit=MAIL_SCAN_MAX_PER_MAILBOX,
+        search_filter=None,
+        view="singleton",
+        lock_wait=0,
     )
 
 
@@ -404,7 +408,7 @@ async def test_verify_mail_partitions_distinct_mailboxes(mocker):
     # Signature must match what list_index_window actually calls with: a stale
     # stub raises TypeError, which the verifier's fail-open branch swallows, and
     # the test then passes without exercising partitioning at all.
-    async def list_messages(mailbox_id, *, limit, search_filter, view):
+    async def list_messages(mailbox_id, *, limit, search_filter, view, lock_wait):
         return {10: [{"databaseId": 1}], 20: [{"databaseId": 2}]}[mailbox_id]
 
     mail_client = SimpleNamespace(
@@ -1857,7 +1861,11 @@ async def test_verify_mail_applies_the_same_filter_the_scanner_indexed(mocker):
 
     assert result == {"10"}
     list_messages.assert_awaited_once_with(
-        10, limit=MAIL_SCAN_MAX_PER_MAILBOX, search_filter="tags:7", view="singleton"
+        10,
+        limit=MAIL_SCAN_MAX_PER_MAILBOX,
+        search_filter="tags:7",
+        view="singleton",
+        lock_wait=0,
     )
 
 
