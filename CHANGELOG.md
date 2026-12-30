@@ -5,6 +5,30 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## Bridgette v3.0.0 (2026-12-30)
+
+This standalone source release incorporates upstream application `0.300.1`.
+It is a major Bridgette release because the public OAuth refresh, Mail delete,
+MCP resource error, and HTTP search contracts changed. See
+[the migration guide](docs/BRIDGETTE-3.0-MIGRATION.md).
+
+### Added
+
+- Cross-board Deck due-date listing and Nextcloud-file mail attachments.
+- Optional Lance vector store. Qdrant remains the default backend.
+
+### Changed
+
+- OAuth refresh grants require the issuing client identity, and confidential
+  clients authenticate. Reused or invalid refresh grants are rejected.
+- Mail delete moves messages to Trash and requires `permanent=true` to expunge
+  an already trashed message.
+- MCP resources return standard protocol error codes; HTTP indexed search
+  requires a stored app password and checks live access to result text.
+
+This is a source release. Package publication, deployment, and LKG designation
+remain separate decisions.
+
 ## v0.300.1 (2026-12-30)
 
 ### Fix
