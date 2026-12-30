@@ -711,8 +711,14 @@ async def test_archived_cards_by_stack_maps_stack_id_to_cards(mocker):
 
 async def test_enriched_stack_uses_board_listing_for_labels(mocker):
     board_stack = DeckStack(
-        id=5, title="To do", boardId=7, order=0, deletedAt=0,
-        cards=[_make_card(51, labels=[DeckLabel(id=3, title="Urgent", color="FF0000")])],
+        id=5,
+        title="To do",
+        boardId=7,
+        order=0,
+        deletedAt=0,
+        cards=[
+            _make_card(51, labels=[DeckLabel(id=3, title="Urgent", color="FF0000")])
+        ],
     )
     client = mocker.MagicMock()
     client.deck.get_stacks = mocker.AsyncMock(return_value=[board_stack])
