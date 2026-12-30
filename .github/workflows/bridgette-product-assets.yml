@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Immutable v1.12.x product tag
+        description: Immutable v1.12.x or v3.0.x product tag
         required: true
         type: string
       revision:
@@ -43,9 +43,9 @@ jobs:
         env:
           AI_NOTICE_PRIVATE_L1_TEXT: ${{ secrets.AI_NOTICE_PRIVATE_L1_FILE }}
         run: |
-          if [[ ! "$TAG" =~ ^v1\.12\.[0-9]+$ ]] ||
+          if [[ ! "$TAG" =~ ^(v1\.12\.[0-9]+|v3\.0\.[1-9][0-9]*)$ ]] ||
              [[ ! "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Expected a v1.12.x product tag and full commit SHA." >&2
+            echo "Expected a v1.12.x or v3.0.x product tag and full commit SHA." >&2
             exit 1
           fi
           if [ -z "$AI_NOTICE_PRIVATE_L1_TEXT" ]; then
@@ -102,10 +102,16 @@ jobs:
           set -euo pipefail
           server=$(sed -n 's/^version = "\(.*\)"/\1/p' package-source/pyproject.toml)
           client=$(sed -n 's/^version = "\(.*\)"/\1/p' package-source/packages/nextcloud-client/pyproject.toml)
-          if [ "$server" != 0.212.0 ] || [ "$client" != 0.212.0 ]; then
-            echo "v1.12.x must retain the 0.212.0 server/client baseline." >&2
+          case "$TAG" in
+            v1.12.*) version=0.212.0 ;;
+            v3.0.*) version=0.300.1 ;;
+            *) echo "Unsupported product tag." >&2; exit 1 ;;
+          esac
+          if [ "$server" != "$version" ] || [ "$client" != "$version" ]; then
+            echo "$TAG requires the $version server/client baseline." >&2
             exit 1
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
@@ -120,10 +126,10 @@ jobs:
           mkdir publication-dist
           git -C package-source archive --format=tar HEAD | gzip -n > "publication-dist/bridgette-$TAG-source.tar.gz"
           for name in \
-            nextcloud_mcp_server-0.212.0-py3-none-any.whl \
-            nextcloud_mcp_server-0.212.0.tar.gz \
-            nextcloud_client-0.212.0-py3-none-any.whl \
-            nextcloud_client-0.212.0.tar.gz; do
+            "nextcloud_mcp_server-$VERSION-py3-none-any.whl" \
+            "nextcloud_mcp_server-$VERSION.tar.gz" \
+            "nextcloud_client-$VERSION-py3-none-any.whl" \
+            "nextcloud_client-$VERSION.tar.gz"; do
             install -m 0644 "package-source/dist/$name" "publication-dist/$name"
           done
           (cd publication-dist && sha256sum *.tar.gz *.whl > SHA256SUMS && sha256sum -c SHA256SUMS)
