@@ -148,7 +148,8 @@ async def test_unchecked_access_serves_the_owner_only(fetch, doc_type, user, sta
     assert response.status_code == status
 
 
-async def test_file_is_refused_when_its_access_check_fails(index):
+@pytest.mark.parametrize("owners", [["bob"], [], None])
+async def test_file_is_refused_when_its_access_check_fails(index, owners):
     client = SimpleNamespace(
         webdav=SimpleNamespace(
             file_accessible_by_id=AsyncMock(side_effect=_http_error(503))
@@ -162,6 +163,42 @@ async def test_file_is_refused_when_its_access_check_fails(index):
         chunk_start=0,
         chunk_end=9,
         chunk_index=0,
-        accessible_owners=["bob"],
+        accessible_owners=owners,
     )
     assert context is None
+    client.webdav.file_accessible_by_id.assert_awaited_once_with(7)
+
+
+@pytest.mark.parametrize("owners", [None, []])
+async def test_file_without_owner_list_still_checks_live_access(index, owners):
+    client = SimpleNamespace(
+        webdav=SimpleNamespace(file_accessible_by_id=AsyncMock(return_value=False))
+    )
+    context = await get_chunk_with_context(
+        nc_client=client,  # type: ignore[arg-type]
+        user_id="bob",
+        doc_id="7",
+        doc_type="file",
+        chunk_start=0,
+        chunk_end=9,
+        chunk_index=0,
+        accessible_owners=owners,
+    )
+    assert context is None
+    client.webdav.file_accessible_by_id.assert_awaited_once_with(7)
+
+
+async def test_non_numeric_file_id_does_not_fall_through_to_cached_acl(index):
+    client = SimpleNamespace(webdav=SimpleNamespace(file_accessible_by_id=AsyncMock()))
+    context = await get_chunk_with_context(
+        nc_client=client,  # type: ignore[arg-type]
+        user_id="bob",
+        doc_id="invalid",
+        doc_type="file",
+        chunk_start=0,
+        chunk_end=9,
+        chunk_index=0,
+        accessible_owners=None,
+    )
+    assert context is None
+    client.webdav.file_accessible_by_id.assert_not_awaited()
