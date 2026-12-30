@@ -720,7 +720,10 @@ class LanceVectorStore:
                 + ")"
             )
         literals = ", ".join(
-            _quote(str(v)) if key in TEXT_FIELDS else _quote(_json(v)) for v in values
+            _quote(str(v))
+            if key in TEXT_FIELDS
+            else _quote(_json(str(v) if key == "doc_id" else v))
+            for v in values
         )
         return f"{column} IN ({literals})"
 
@@ -1314,7 +1317,9 @@ class LanceVectorStore:
 
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
-            await self.delete_where(AnyOf("doc_id", tuple(doc_ids)))
+            await self.delete_where(
+                AnyOf("doc_id", tuple(str(doc_id) for doc_id in doc_ids))
+            )
 
     async def delete_where(self, filter: Filter) -> None:
         _check_filter(filter)

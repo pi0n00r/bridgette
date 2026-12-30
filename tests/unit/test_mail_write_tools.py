@@ -837,6 +837,7 @@ def fake_files(mocker, fake_mail):
     known = {
         "/Documents/invoice.pdf": {"id": 7, "name": "invoice.pdf"},
         "/Photos/a.png": {"id": 8, "name": "a.png"},
+        "/Documents/report.pdf ": {"id": 9, "name": "report.pdf "},
     }
 
     async def resolve(webdav, path, folder_message, *, policy=None):
@@ -885,6 +886,24 @@ async def test_attachments_reach_the_mail_client(
     ]
     assert fake_files.await_count == 2
     assert "2 attachment(s): invoice.pdf, a.png" in result.message
+
+
+@pytest.mark.parametrize("tool_name", WRITE_TOOLS)
+async def test_attachment_path_keeps_trailing_filename_space(
+    mail_tools, fake_mail, fake_files, tool_name
+):
+    await _call(
+        mail_tools[tool_name],
+        account_id=1,
+        to=[{"email": "a@example.com"}],
+        subject="Report",
+        body="Attached.",
+        attachments=["/Documents/report.pdf "],
+    )
+    client_call = getattr(fake_mail, tool_name.removeprefix("nc_mail_"))
+    assert client_call.await_args.kwargs["attachment_paths"] == [
+        "/Documents/report.pdf "
+    ]
 
 
 @pytest.mark.parametrize("tool_name", WRITE_TOOLS)

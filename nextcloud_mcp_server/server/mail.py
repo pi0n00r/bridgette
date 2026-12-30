@@ -748,11 +748,11 @@ async def _resolve_attachments(
     infos: list[dict] = []
     seen: set[str] = set()
     for raw in paths:
-        path = "/" + raw.strip().strip("/")
-        if path == "/":
+        if not raw.strip().strip("/"):
             raise MCPError(
                 code=INVALID_PARAMS, message="Empty attachment path. Nothing was sent."
             )
+        path = "/" + raw.strip("/")
         if path in seen:
             continue
         seen.add(path)
