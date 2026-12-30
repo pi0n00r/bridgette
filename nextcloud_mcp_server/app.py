@@ -531,7 +531,7 @@ def _lance_maintenance() -> Any:
     schedules otherwise), and exports the last-success gauge either way.
     """
     settings = get_settings()
-    if settings.vector_backend != "lance":
+    if not settings.vector_sync_enabled or settings.vector_backend != "lance":
         return nullcontext()
     from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
         maintenance,
@@ -3565,7 +3565,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
         # Lance index preload (ADR-047): GATING while it runs, in memory only.
         # "not ready" until it finished, failed or reached its time limit.
-        if settings.vector_backend == "lance":
+        if settings.vector_sync_enabled and settings.vector_backend == "lance":
             from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
                 preload_state,
             )
