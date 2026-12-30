@@ -23,6 +23,7 @@ from urllib.parse import quote
 
 import anyio
 import pytest
+import sqlalchemy as sa
 from cryptography.fernet import Fernet
 
 from nextcloud_mcp_server.auth import client_registry, oauth_routes
@@ -35,6 +36,7 @@ from nextcloud_mcp_server.auth.oauth_routes import (
 from nextcloud_mcp_server.auth.storage import (
     _REFRESH_GRANT_RETENTION_SECONDS,
     RefreshTokenStorage,
+    _ExecuteCtx,
 )
 
 pytestmark = pytest.mark.unit
@@ -133,6 +135,39 @@ async def test_only_one_rotation_of_a_token_wins(storage):
         "h1", "h3", 3600, client_id=_CLIENT
     )
     assert await storage.get_refresh_token_client("h3") is None
+
+
+async def test_rotation_refuses_binding_replaced_after_owner_check(
+    storage, monkeypatch
+):
+    """A new authorization can reassign the token before its conditional update."""
+    await storage.bind_refresh_token_client("h1", _CLIENT, ttl_seconds=3600)
+    await storage.bind_refresh_token_client("other", _OTHER_CLIENT, ttl_seconds=3600)
+    replacement = await storage.get_refresh_token_client("other")
+    original_resolve = _ExecuteCtx._resolve
+
+    async def replace_before_consumption(ctx):
+        if "UPDATE refresh_grant_tokens SET consumed_at" in ctx._sql:
+            # Commit the competing binding after rotation's SELECT, then let
+            # its UPDATE run against that new committed state.
+            await ctx._conn.execute(
+                sa.text(
+                    "UPDATE refresh_grant_tokens SET grant_id = :grant_id "
+                    "WHERE token_hash = :token_hash"
+                ),
+                {"grant_id": replacement.grant_id, "token_hash": "h1"},
+            )
+            await ctx._conn.commit()
+        return await original_resolve(ctx)
+
+    monkeypatch.setattr(_ExecuteCtx, "_resolve", replace_before_consumption)
+    assert not await storage.rotate_refresh_token_client(
+        "h1", "successor", 3600, client_id=_CLIENT
+    )
+    rebound = await storage.get_refresh_token_client("h1")
+    assert rebound.grant_id == replacement.grant_id
+    assert rebound.consumed_at is None
+    assert await storage.get_refresh_token_client("successor") is None
 
 
 @pytest.mark.parametrize("claimed_hash", ["h1", "h2"], ids=["same", "rotated"])

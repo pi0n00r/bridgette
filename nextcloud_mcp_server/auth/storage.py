@@ -1882,12 +1882,13 @@ class RefreshTokenStorage:
                 return False
             grant_id = row["grant_id"]
 
-            # One conditional UPDATE decides which of two concurrent refreshes
-            # with the same token wins; the other matches no row.
+            # One conditional UPDATE decides which concurrent refresh wins.
+            # Require the grant we checked: a new authorization may rebind the
+            # same token between the SELECT and this UPDATE.
             cursor = await db.execute(
                 """
                 UPDATE refresh_grant_tokens SET consumed_at = ?, expires_at = ?
-                WHERE token_hash = ? AND consumed_at IS NULL
+                WHERE token_hash = ? AND grant_id = ? AND consumed_at IS NULL
                   AND NOT EXISTS (
                       SELECT 1 FROM refresh_grants g
                       WHERE g.grant_id = refresh_grant_tokens.grant_id
@@ -1900,6 +1901,7 @@ class RefreshTokenStorage:
                     # that its reuse is recognised while that one is usable.
                     expires_at,
                     token_hash,
+                    grant_id,
                 ),
             )
             if cursor.rowcount == 0:
