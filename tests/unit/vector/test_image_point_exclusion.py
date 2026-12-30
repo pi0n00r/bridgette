@@ -78,6 +78,9 @@ ALLOWED = {
     "vector/payload_buffer.py::_reread": (
         "reads a document's readers; an image-only file has only its image point"
     ),
+    "vector/payload_buffer.py::_inconsistent_reader_docs": (
+        "reconciles ACL readers on every real point, including image-only files"
+    ),
     "vector/placeholder.py::sweep_orphan_placeholders": "placeholders only",
     "vector/purge.py::purge_doc_types": "document-scoped purge",
     "vector/store/qdrant/client.py::_backfill_doc_id_to_string": "migration of every point",

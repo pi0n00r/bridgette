@@ -319,8 +319,8 @@ async def test_an_acl_update_leaves_the_excerpt_files_alone(store, update, monke
         return {
             f.path
             for fragment in ds.get_fragments()
-            for f in fragment.metadata.data_files()
-            if field_id in f.field_ids()
+            for f in fragment.metadata.files
+            if field_id in f.fields
         }
 
     # Lance patches the given columns in place for rows its ``id`` index
