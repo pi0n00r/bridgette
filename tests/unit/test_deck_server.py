@@ -24,6 +24,7 @@ from nextcloud_mcp_server.server.deck import (
     _archived_cards_by_stack,
     _extract_uid,
     _filter_cards,
+    _get_enriched_stack,
     _resolve_note_attach_path,
     _resolve_note_path,
     _shape_cards,
@@ -706,3 +707,27 @@ async def test_archived_cards_by_stack_maps_stack_id_to_cards(mocker):
     assert [c.id for c in result[3]] == [10]
     assert result[4] == []
     client.deck.get_archived_stacks.assert_awaited_once_with(1)
+
+
+async def test_enriched_stack_uses_board_listing_for_labels(mocker):
+    board_stack = DeckStack(
+        id=5, title="To do", boardId=7, order=0, deletedAt=0,
+        cards=[_make_card(51, labels=[DeckLabel(id=3, title="Urgent", color="FF0000")])],
+    )
+    client = mocker.MagicMock()
+    client.deck.get_stacks = mocker.AsyncMock(return_value=[board_stack])
+
+    result = await _get_enriched_stack(client, 7, 5)
+
+    assert result is board_stack
+    assert result.cards[0].labels[0].title == "Urgent"
+    client.deck.get_stacks.assert_awaited_once_with(7)
+    client.deck.get_stack.assert_not_called()
+
+
+async def test_enriched_stack_returns_none_when_stack_is_not_on_board(mocker):
+    client = mocker.MagicMock()
+    client.deck.get_stacks = mocker.AsyncMock(return_value=[])
+
+    assert await _get_enriched_stack(client, 7, 5) is None
+    client.deck.get_stacks.assert_awaited_once_with(7)

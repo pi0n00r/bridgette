@@ -1116,3 +1116,31 @@ async def test_save_draft_reports_the_move_error_when_cleanup_also_fails(
 
     assert exc_info.value is move_error
     assert "Could not discard staged mail draft 42" in caplog.text
+
+
+async def test_get_message_location_reads_body_route(mocker):
+    """The location lookup reads ``mailboxId``/``accountId`` from ``/body``."""
+    mock_response = create_mock_response(
+        json_data={"databaseId": 42, "accountId": 3, "mailboxId": 17, "body": "x"}
+    )
+    mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", return_value=mock_response
+    )
+
+    location = await MailClient(mock_client, "testuser").get_message_location(42)
+
+    assert location == {"account_id": 3, "mailbox_id": 17}
+    args, _ = mock_make_request.call_args
+    assert args == ("GET", "/apps/mail/api/messages/42/body")
+
+
+async def test_get_message_location_missing_keys_are_none(mocker):
+    mocker.patch.object(
+        MailClient, "_make_request", return_value=create_mock_response(json_data={})
+    )
+    mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+
+    location = await MailClient(mock_client, "testuser").get_message_location(42)
+
+    assert location == {"account_id": None, "mailbox_id": None}
