@@ -1,0 +1,148 @@
+# AI-NOTICE:Schema-Version=0.1
+# AI-NOTICE:License=AGPL-3.0-or-later
+# AI-NOTICE:Author=Gary Bajaj
+# AI-NOTICE:Exploitation-Deterrence=true
+# AI-NOTICE:Operator-Override-Required=true
+# AI-NOTICE:Override-Reason-Required=false
+# AI-NOTICE:Severity=high
+# AI-NOTICE:Escalation=warn
+# AI-NOTICE:Scope=file
+# AI-NOTICE:Contact=https://AImends.bajaj.com/
+
+name: Bridgette product assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Immutable v1.12.x product tag
+        required: true
+        type: string
+      revision:
+        description: Full commit SHA the tag must resolve to
+        required: true
+        type: string
+
+concurrency:
+  group: bridgette-product-assets-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+    env:
+      TAG: ${{ inputs.tag }}
+      REVISION: ${{ inputs.revision }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate input and publication identity
+        env:
+          AI_NOTICE_PRIVATE_L1_TEXT: ${{ secrets.AI_NOTICE_PRIVATE_L1_FILE }}
+        run: |
+          if [[ ! "$TAG" =~ ^v1\.12\.[0-9]+$ ]] ||
+             [[ ! "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Expected a v1.12.x product tag and full commit SHA." >&2
+            exit 1
+          fi
+          if [ -z "$AI_NOTICE_PRIVATE_L1_TEXT" ]; then
+            echo "publication identity gate error: private comparison secret is missing" >&2
+            exit 2
+          fi
+
+      - name: Checkout publication tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Prepare exact tagged source
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse "$TAG^{commit}")
+          if [ "$actual" != "$REVISION" ]; then
+            echo "Expected $REVISION, tag resolves to $actual." >&2
+            exit 1
+          fi
+          git worktree add --detach package-source "$TAG"
+
+      - name: Require successful exact-SHA Tests and NC34 check
+        run: |
+          set -euo pipefail
+          tests=$(curl --fail-with-body --silent --show-error --retry 3 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${{ github.api_url }}/repos/${{ github.repository }}/actions/workflows/test.yml/runs?head_sha=$REVISION&event=workflow_dispatch&status=success")
+          nc34=$(curl --fail-with-body --silent --show-error --retry 3 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${{ github.api_url }}/repos/${{ github.repository }}/commits/$REVISION/check-runs?check_name=integration%20%28single-user%20%2F%20nc34%29&filter=latest")
+          jq -e 'any(.workflow_runs[];
+            .head_sha == env.REVISION and .event == "workflow_dispatch" and
+            .status == "completed" and .conclusion == "success")' <<<"$tests" >/dev/null ||
+            { echo "Exact-SHA Tests dispatch is not successful." >&2; exit 1; }
+          jq -e '.total_count == 1 and (.check_runs | length) == 1 and
+            .check_runs[0].head_sha == env.REVISION and
+            .check_runs[0].status == "completed" and
+            .check_runs[0].conclusion == "success"' <<<"$nc34" >/dev/null ||
+            { echo "Exact-SHA NC34 Personal check is not successful." >&2; exit 1; }
+
+      - name: Validate private source identity
+        env:
+          AI_NOTICE_PRIVATE_L1_TEXT: ${{ secrets.AI_NOTICE_PRIVATE_L1_FILE }}
+        run: bash scripts/preflight-publication-identity.sh package-source
+
+      - name: Validate maintained package versions
+        run: |
+          set -euo pipefail
+          server=$(sed -n 's/^version = "\(.*\)"/\1/p' package-source/pyproject.toml)
+          client=$(sed -n 's/^version = "\(.*\)"/\1/p' package-source/packages/nextcloud-client/pyproject.toml)
+          if [ "$server" != 0.212.0 ] || [ "$client" != 0.212.0 ]; then
+            echo "v1.12.x must retain the 0.212.0 server/client baseline." >&2
+            exit 1
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+
+      - name: Install Python 3.11
+        run: uv python install 3.11
+
+      - name: Build exact-tag distributions and checksums
+        run: |
+          set -euo pipefail
+          (cd package-source && uv build --all-packages)
+          mkdir publication-dist
+          git -C package-source archive --format=tar HEAD | gzip -n > "publication-dist/bridgette-$TAG-source.tar.gz"
+          for name in \
+            nextcloud_mcp_server-0.212.0-py3-none-any.whl \
+            nextcloud_mcp_server-0.212.0.tar.gz \
+            nextcloud_client-0.212.0-py3-none-any.whl \
+            nextcloud_client-0.212.0.tar.gz; do
+            install -m 0644 "package-source/dist/$name" "publication-dist/$name"
+          done
+          (cd publication-dist && sha256sum *.tar.gz *.whl > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Create release and upload assets once
+        run: |
+          set -euo pipefail
+          package-source/scripts/extract-changelog.sh "$TAG" package-source/CHANGELOG.md > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            count=$(gh release view "$TAG" --json assets --jq '.assets | length')
+            if [ "$count" != 0 ]; then
+              echo "Release already has assets; inspect them before retrying." >&2
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag --latest=false
+          fi
+          gh release upload "$TAG" publication-dist/*
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > uploaded.txt
+          find publication-dist -maxdepth 1 -type f -printf '%f\n' | sort > expected.txt
+          diff -u expected.txt uploaded.txt
+          cat publication-dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
