@@ -46,6 +46,7 @@ from nextcloud_mcp_server.vector.sharing_state import (
 from nextcloud_mcp_server.vector.store import (
     AnyOf,
     Eq,
+    Not,
     PayloadUpdate,
     VectorStore,
     all_of,
@@ -184,9 +185,64 @@ class PayloadBuffer:
                 found[key] = dict(page.chunks[0].payload or {})
         return found
 
+    async def _inconsistent_reader_docs(
+        self,
+        store: VectorStore,
+        pending: dict[tuple[str, str], _Pending],
+        current: dict[tuple[str, str], dict],
+    ) -> set[tuple[str, str]]:
+        """Find real chunks missing a reader already present in chunk 0.
+
+        One batched, indexed probe keeps steady scans write-free. A racing
+        re-index may leave later chunks behind even though the sampled first
+        chunk already has every buffered reader.
+        """
+        probes = []
+        candidates: set[tuple[str, str]] = set()
+        for (doc_type, doc_id), entry in pending.items():
+            payload = current.get((doc_type, doc_id))
+            if payload is None or not entry.readers:
+                continue
+            recorded = _recorded_readers(payload)
+            if any(reader not in recorded for reader in entry.readers):
+                continue  # the ordinary union write already covers this doc
+            candidates.add((doc_type, doc_id))
+            probes.append(
+                all_of(
+                    _document_filter(doc_id, doc_type, real_only=True),
+                    any_of(
+                        *(
+                            Not(Eq(ACL_PRINCIPALS_KEY, reader))
+                            for reader in entry.readers
+                        )
+                    ),
+                )
+            )
+        if not probes:
+            return set()
+        inconsistent: set[tuple[str, str]] = set()
+        cursor = None
+        while True:
+            page = await store.list_chunks(
+                any_of(*probes),
+                cursor,
+                _REREAD_PAGE_SIZE,
+                with_vectors=False,
+                fields=["doc_id", "doc_type"],
+            )
+            for record in page.chunks:
+                payload = record.payload or {}
+                inconsistent.add(
+                    (str(payload.get("doc_type")), str(payload.get("doc_id")))
+                )
+            cursor = page.next_cursor
+            if cursor is None or inconsistent == candidates:
+                return inconsistent
+
     async def _write(self, pending: dict[tuple[str, str], _Pending]) -> int:
         store = await self._get_store()
         current = await self._reread(store, list(pending))
+        inconsistent = await self._inconsistent_reader_docs(store, pending, current)
         updates: list[PayloadUpdate] = []
         for key, entry in pending.items():
             payload = current.get(key)
@@ -195,9 +251,10 @@ class PayloadBuffer:
             changes = dict(entry.changes)
             readers = _recorded_readers(payload)
             new_readers = [r for r in entry.readers if r not in readers]
-            if new_readers:
-                # Sorted union, as the per-document writes stored it.
-                changes[ACL_PRINCIPALS_KEY] = sorted(set(readers) | set(new_readers))
+            if new_readers or key in inconsistent:
+                # Write the union to every real point, including a partial
+                # chunk set whose sampled first chunk already has the reader.
+                changes[ACL_PRINCIPALS_KEY] = sorted(set(readers) | set(entry.readers))
             if entry.modified_at is not None and entry.modified_at > (
                 payload.get("modified_at") or 0
             ):

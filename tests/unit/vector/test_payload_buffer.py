@@ -183,6 +183,54 @@ async def test_no_change_means_no_write(store):
     assert store.writes == []
 
 
+async def test_existing_reader_claim_repairs_a_chunk_missing_that_reader(store):
+    points = _doc("1", ["alice", "bob"], chunks=2)
+    points[1] = ChunkRecord(
+        id=points[1].id,
+        payload={**points[1].payload, "acl_principals": ["user:alice"]},
+        dense=points[1].dense,
+        sparse=points[1].sparse,
+    )
+    await store.inner.upsert_chunks(points)
+    buf = PayloadBuffer(store)
+    buf.add_reader("1", "file", "user:bob")
+
+    assert await buf.flush() == 1
+    assert len(store.writes) == 1
+    for payload in _real(await _payloads(store, "1")):
+        assert payload["acl_principals"] == ["user:alice", "user:bob"]
+
+
+async def test_existing_reader_claim_repairs_lance_chunk(tmp_path):
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        Bm25Params,
+        LanceVectorStore,
+    )
+
+    inner = LanceVectorStore(
+        str(tmp_path),
+        "buffer",
+        bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
+        dense_dimension=DIM,
+    )
+    await inner.ensure_ready()
+    store = RecordingStore(inner)
+    points = _doc("lance-1", ["alice", "bob"], chunks=2)
+    points[1] = ChunkRecord(
+        id=points[1].id,
+        payload={**points[1].payload, "acl_principals": ["user:alice"]},
+        dense=points[1].dense,
+        sparse=points[1].sparse,
+    )
+    await inner.upsert_chunks(points)
+    buf = PayloadBuffer(store)
+    buf.add_reader("lance-1", "file", "user:bob")
+
+    assert await buf.flush() == 1
+    for payload in _real(await _payloads(store, "lance-1")):
+        assert payload["acl_principals"] == ["user:alice", "user:bob"]
+
+
 async def test_reread_reads_one_record_per_document(store):
     """AC-28: many-chunk documents plus one image-only file."""
     for doc_id in ("1", "2", "3"):
