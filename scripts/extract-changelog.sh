@@ -21,8 +21,17 @@ fi
 # tag is never interpreted as a pattern, so this stays correct if the tag or
 # heading format ever grows a character that means something to a regex.
 section=$(awk -v tag="$TAG" '
-    BEGIN { heading = "## " tag; dated = heading " (" }
-    !found && ($0 == heading || substr($0, 1, length(dated)) == dated) { found = 1; next }
+    BEGIN {
+        heading = "## " tag
+        dated = heading " ("
+        branded = "## Bridgette " tag
+        branded_dated = branded " ("
+    }
+    !found && ($0 == heading || substr($0, 1, length(dated)) == dated ||
+               $0 == branded || substr($0, 1, length(branded_dated)) == branded_dated) {
+        found = 1
+        next
+    }
     found && substr($0, 1, 3) == "## " { exit }
     found { print }
 ' "$CHANGELOG")

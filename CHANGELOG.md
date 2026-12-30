@@ -1,5 +1,17 @@
 # Changelog - MCP Server
 
+## Bridgette v1.12.29 (2026-12-30)
+
+The application and nextcloud-client baseline remains `0.212.0`.
+
+### Fixed
+
+- Format the Deck stack-label regression test so the hosted release suite can
+  qualify the selected v1.12.28 backports. Runtime behavior is unchanged.
+
+This is a successor source release because the published v1.12.28 tag remains
+immutable. Package publication and deployment are separate.
+
 ## Bridgette v1.12.28 (2026-12-30)
 
 The application and nextcloud-client baseline remains `0.212.0`.
