@@ -470,7 +470,7 @@ async def get_chunk_with_context(
     # verify live access to a note, Deck card or Collectives page first
     # (``_tag_policy_withholds``, or ``verify_search_results`` for a search).
     lookup_owners: list[str] | None = None  # None ⇒ self-only
-    if doc_type == "file" and accessible_owners:
+    if doc_type == "file":
         try:
             if await nc_client.webdav.file_accessible_by_id(int(doc_id)):
                 lookup_owners = accessible_owners
@@ -486,9 +486,9 @@ async def get_chunk_with_context(
                 )
                 return None
         except (ValueError, TypeError):
-            # Non-numeric doc_id: shouldn't happen (endpoints validate), but
-            # degrade to self-only rather than raising.
-            logger.warning("Non-numeric file doc_id %r; using self-only scope", doc_id)
+            # A malformed id must not fall through to a cached ACL lookup.
+            logger.warning("Non-numeric file doc_id %r; refusing chunk context", doc_id)
+            return None
         except HTTPStatusError as exc:
             # Access unknown: refuse. The self-only lookup is no safe fallback,
             # since it also matches a former reader still in acl_principals.
