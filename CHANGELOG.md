@@ -1,5 +1,22 @@
 # Changelog - MCP Server
 
+## Bridgette v1.12.28 (2026-12-30)
+
+The application and nextcloud-client baseline remains `0.212.0`.
+
+### Fixed
+
+- Guard mail deletion: move messages to Trash without expunging them, refuse
+  retries in Trash unless `permanent=true`, and fail closed when mailbox
+  location or Trash cannot be determined.
+- Read Deck's board-level stack listing for single-stack tools so labels and
+  comment counts are available.
+- Preserve a Deck card's completion time when editing other fields, accept
+  unresolved share identities, and retry CalDAV discovery after outages.
+
+This source release backports selected fixes without Lance or a full upstream
+merge. Container package publication and deployment are separate.
+
 ## Unreleased Bridgette 1.12.x fixes
 
 - Preserve a Deck card's completion time when editing other fields; an explicit empty completion value reopens the card.
