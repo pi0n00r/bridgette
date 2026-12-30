@@ -38,6 +38,7 @@ import json
 import logging
 import string
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -46,6 +47,7 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.mail import (
+    AttachmentsDroppedError,
     InvalidSearchFilter,
     MailboxNotCachedError,
     MailClient,
@@ -476,6 +478,115 @@ async def test_sync_mailbox_without_deadline_raises_timeouts(mocker):
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     with pytest.raises(httpx2.TimeoutException):
         await client.sync_mailbox(2)
+
+
+@pytest.fixture
+def clock(mocker):
+    """A clock that only sleeping moves, so waiting for a lock takes no time."""
+    now = [1000.0]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    # Replace the module's names, not the functions: the event loop uses them too.
+    mocker.patch(
+        "nextcloud_client.mail.time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    mocker.patch("nextcloud_client.mail.anyio", SimpleNamespace(sleep=sleep))
+    return now
+
+
+async def test_list_messages_waits_for_a_locked_mailbox(mocker, clock):
+    """Mail answers 409 while another sync holds the mailbox, even for a
+    cached one. The listing is repeated until the lock is gone."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _http_error(409),
+            _http_error(409),
+            create_mock_response(json_data=[{"databaseId": 7}]),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.list_messages(2, lock_wait=5.0) == [{"databaseId": 7}]
+    assert mock_make_request.call_count == 3
+
+
+@pytest.mark.parametrize("lock_wait", [0, 5.0])
+async def test_list_messages_gives_up_on_a_mailbox_that_stays_locked(
+    mocker, clock, lock_wait
+):
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=_http_error(409)
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        await client.list_messages(2, lock_wait=lock_wait)
+
+    assert exc_info.value.response.status_code == 409
+    assert clock[0] - 1000.0 <= lock_wait
+    assert (mock_make_request.call_count > 1) is (lock_wait > 0)
+
+
+async def test_list_messages_waits_for_a_lock_around_the_initial_sync(mocker, clock):
+    """An uncached mailbox another process starts to load: the sync and the
+    listing after it can both meet the lock."""
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _http_error(400, _NOT_CACHED_BODY),
+            _http_error(409),
+            create_mock_response(json_data={}),
+            _http_error(409),
+            create_mock_response(json_data=[{"databaseId": 7}]),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.list_messages(2, lock_wait=5.0) == [{"databaseId": 7}]
+
+
+async def test_sync_mailbox_spends_its_deadline_on_a_lock(mocker, clock):
+    """A mailbox locked for the whole budget is an incomplete sync, and no
+    request is sent without time left for it."""
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=_http_error(409)
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, deadline=5.0) is False
+
+    assert mock_make_request.call_count > 1
+    assert all(c.kwargs["timeout"] > 0 for c in mock_make_request.call_args_list)
+    assert clock[0] - 1000.0 <= 5.0
+
+
+async def test_sync_mailbox_without_deadline_raises_when_it_stays_locked(mocker, clock):
+    mocker.patch.object(MailClient, "_make_request", side_effect=_http_error(409))
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.sync_mailbox(2, lock_wait=5.0)
+
+
+async def test_sync_mailbox_lock_waits_do_not_use_up_the_rounds(mocker, clock):
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _http_error(409),
+            _http_error(409),
+            create_mock_response(status_code=202, json_data={}),
+            create_mock_response(json_data={}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, max_rounds=2, lock_wait=5.0) is True
 
 
 async def test_sync_mailbox_changes_sends_what_the_web_ui_sends(mocker):
@@ -955,6 +1066,62 @@ async def test_send_message_outbox_payload(mocker):
     }
 
 
+def _outbox_created(outbox_id: int, kept: list[str]) -> httpx2.Response:
+    """``OutboxController::create``'s answer: the LocalMessage with the
+    attachments Mail kept (``LocalAttachment::jsonSerialize``)."""
+    return create_mock_response(
+        status_code=201,
+        json_data={
+            "status": "success",
+            "data": {
+                "id": outbox_id,
+                "attachments": [
+                    {"id": i, "type": "local", "fileName": name}
+                    for i, name in enumerate(kept, 1)
+                ],
+            },
+        },
+    )
+
+
+async def test_send_message_outbox_payload_with_attachments(mocker):
+    """Attachments go out as Mail's ``cloud`` type, which Mail reads from Files."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _outbox_created(42, ["invoice.pdf", "a.png"]),
+            create_mock_response(status_code=204, content=b""),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    await client.send_message(
+        1,
+        [{"email": "a@b.com"}],
+        "Hi",
+        "body",
+        attachment_paths=["/Documents/invoice.pdf", "/Photos/a.png"],
+    )
+    assert mock_make_request.call_args_list[1].args == (
+        "POST",
+        "/apps/mail/api/outbox/42",
+    )
+
+    payload = mock_make_request.call_args_list[0].kwargs["json"]
+    assert payload["attachments"] == [
+        {"type": "cloud", "fileName": "/Documents/invoice.pdf"},
+        {"type": "cloud", "fileName": "/Photos/a.png"},
+    ]
+
+
+async def test_outbox_payload_omits_attachments_when_none(mocker):
+    payload = MailClient._local_message_payload(
+        1, [], "s", "b", False, cc=None, bcc=None, attachment_paths=[]
+    )
+    assert "attachments" not in payload
+
+
 # --- Drafts -----------------------------------------------------------------
 
 
@@ -1293,3 +1460,117 @@ def test_any_disposition_yields_a_filename_or_none(header):
     filename (the caller synthesises one), never the download."""
     name = MailClient._filename_from_disposition(header)
     assert name is None or isinstance(name, str)
+
+
+async def test_get_message_location_reads_body_route(mocker):
+    """The location lookup reads ``mailboxId``/``accountId`` from ``/body``."""
+    mock_response = create_mock_response(
+        json_data={"databaseId": 42, "accountId": 3, "mailboxId": 17, "body": "x"}
+    )
+    mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", return_value=mock_response
+    )
+
+    location = await MailClient(mock_client, "testuser").get_message_location(42)
+
+    assert location == {"account_id": 3, "mailbox_id": 17}
+    args, _ = mock_make_request.call_args
+    assert args == ("GET", "/apps/mail/api/messages/42/body")
+
+
+async def test_get_message_location_missing_keys_are_none(mocker):
+    mocker.patch.object(
+        MailClient, "_make_request", return_value=create_mock_response(json_data={})
+    )
+    mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+
+    location = await MailClient(mock_client, "testuser").get_message_location(42)
+
+    assert location == {"account_id": None, "mailbox_id": None}
+
+
+# --- Attachments Mail dropped -------------------------------------------------
+
+
+async def test_send_message_discards_the_outbox_message_when_mail_drops_a_file(
+    mocker,
+):
+    """Mail kept one of two files (view-only share, storage failure...).
+
+    The staged message is deleted and never sent, and the error names the
+    file that was dropped.
+    """
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _outbox_created(42, ["invoice.pdf"]),
+            create_mock_response(status_code=202, json_data={"status": "success"}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(AttachmentsDroppedError) as exc_info:
+        await client.send_message(
+            1,
+            [{"email": "a@b.com"}],
+            "Hi",
+            "body",
+            attachment_paths=["/Documents/invoice.pdf", "/Shared/view-only.pdf"],
+        )
+
+    assert exc_info.value.dropped == ["/Shared/view-only.pdf"]
+    calls = [c.args for c in mock_make_request.call_args_list]
+    assert calls[1] == ("DELETE", "/apps/mail/api/outbox/42")
+    assert ("POST", "/apps/mail/api/outbox/42") not in calls
+
+
+async def test_save_draft_discards_the_staged_draft_when_mail_drops_a_file(mocker):
+    """The draft is deleted before the move, so nothing reaches IMAP."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _staged_draft_response(42),
+            create_mock_response(status_code=202, json_data={"status": "success"}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(AttachmentsDroppedError) as exc_info:
+        await client.save_draft(1, [], "Hi", "body", attachment_paths=["/a.pdf"])
+
+    assert exc_info.value.kept == []
+    calls = [c.args for c in mock_make_request.call_args_list]
+    assert calls[1] == ("DELETE", "/apps/mail/api/drafts/42")
+    assert ("POST", "/apps/mail/api/drafts/move/42") not in calls
+
+
+async def test_a_failed_outbox_cleanup_is_logged_and_the_drop_still_raised(
+    mocker, caplog
+):
+    caplog.set_level(logging.WARNING, logger="nextcloud_client.mail")
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[_outbox_created(42, []), _http_error(500)],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(AttachmentsDroppedError):
+        await client.send_message(
+            1, [{"email": "a@b.com"}], "Hi", "body", attachment_paths=["/a.pdf"]
+        )
+
+    assert "Could not discard staged outbox message 42" in caplog.text
+
+
+def test_dropped_tells_same_named_files_apart_by_count():
+    """Mail reports file names only, so two ``report.pdf`` count separately."""
+    error = AttachmentsDroppedError(
+        ["/A/report.pdf", "/B/report.pdf", "/c.png"], ["report.pdf", "c.png"]
+    )
+
+    assert error.dropped == ["/B/report.pdf"]
+    assert "kept 2 of 3" in str(error)

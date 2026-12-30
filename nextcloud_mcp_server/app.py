@@ -22,7 +22,7 @@ import time
 import traceback
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote, unquote, urljoin, urlparse
@@ -524,6 +524,22 @@ def notify_user_provisioned() -> None:
         signal.ring()
 
 
+def _lance_maintenance() -> Any:
+    """The API server's Lance maintenance schedule (ADR-047 §10).
+
+    It schedules only with ``INGEST_QUEUE`` other than ``postgres`` (the worker
+    schedules otherwise), and exports the last-success gauge either way.
+    """
+    settings = get_settings()
+    if settings.vector_backend != "lance":
+        return nullcontext()
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    return maintenance.background(settings, worker=False)
+
+
 def background_task_group() -> TaskGroup | None:
     """The lifespan's long-lived task group, for background work started from a
     request (e.g. SAR export, ADR-040). ``None`` outside the lifespan."""
@@ -926,7 +942,7 @@ async def _check_qdrant_health() -> None:
     """Probe Qdrant (network mode) and record the result in the readiness cache.
 
     Qdrant Cloud's auth gateway 403s unauthenticated requests, so forward the
-    same api-key the configured client uses (see vector/qdrant_client.py).
+    same api-key the configured client uses (see vector/store/qdrant/client.py).
 
     Probes the tenant's **collection** (``GET /collections/{name}``) rather than
     the cluster's ``/readyz``. That matters because the deployed api-key is a
@@ -1039,7 +1055,7 @@ async def _init_qdrant_collection_with_retry() -> None:
     a full traceback every time Qdrant is briefly unreachable during a deploy,
     ride out the window with capped exponential backoff + full jitter. Genuine
     (non-transient) errors fail fast, and the budget still fails clearly if
-    Qdrant stays down. ``get_qdrant_client`` only publishes its singleton after
+    Qdrant stays down. The Qdrant client factory only publishes its singleton after
     migrations succeed, so re-entering it on retry is safe. Set
     ``QDRANT_INIT_MAX_ATTEMPTS=1`` to restore the original fail-fast behavior.
     """
@@ -1056,11 +1072,15 @@ async def _init_qdrant_collection_with_retry() -> None:
         jitter=True,
     )
     async def _attempt() -> None:
-        from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
-            get_qdrant_client,
+        from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+            get_vector_store,
         )
 
-        await get_qdrant_client()  # Triggers collection creation if needed
+        # Building the store provisions the shared client (width check,
+        # collection creation, doc_id backfill, image vector); ensure_ready then
+        # repairs any missing payload index, on every start.
+        store = await get_vector_store()
+        await store.ensure_ready()
 
     try:
         await _attempt()
@@ -1073,6 +1093,32 @@ async def _init_qdrant_collection_with_retry() -> None:
         ) from exc
 
     logger.info("Qdrant collection ready")
+
+
+async def _init_vector_store(*, preload: bool = True) -> None:
+    """Open the configured vector store at startup; its errors stop startup.
+
+    With ``VECTOR_BACKEND=lance`` this opens the Lance table (probe, missing
+    table rule, width and index checks) and, with ``preload``, starts the
+    index preload in the background; no Qdrant client or collection is
+    created. The ingest worker passes ``preload=False``: it only writes.
+    Qdrant keeps its retrying collection init.
+    """
+    if get_settings().vector_backend != "lance":
+        await _init_qdrant_collection_with_retry()
+        return
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        get_lance_store,
+    )
+
+    try:
+        await get_lance_store(preload=preload)
+    except Exception as exc:
+        logger.error("Failed to open the Lance vector store: %s", exc)
+        raise RuntimeError(
+            f"Cannot start vector sync - Lance store failed to open: {exc}"
+        ) from exc
+    logger.info("Lance vector store ready")
 
 
 async def _load_bm25_model() -> None:
@@ -2743,14 +2789,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         from nextcloud_mcp_server.vector.placeholder import (  # noqa: PLC0415
             sweep_orphan_placeholders,
         )
-        from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
-            get_qdrant_client,
+        from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+            get_vector_store,
         )
 
         try:
-            qdrant_client = await get_qdrant_client()
+            store = await get_vector_store()
             collection = settings.get_collection_name()
-            swept, kept = await sweep_orphan_placeholders(qdrant_client, collection)
+            swept, kept = await sweep_orphan_placeholders(store)
             logger.info(
                 "vector_sync.orphan_sweep",
                 extra={
@@ -2882,10 +2928,10 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             # Create client for vector sync (server-level, not per-session)
             client = nextcloud_client_from_env()
 
-            # Initialize Qdrant collection before starting background tasks
-            logger.info("Initializing Qdrant collection...")
+            # Open the vector store (Qdrant or Lance) before starting background tasks
+            logger.info("Initializing the vector store...")
 
-            await _init_qdrant_collection_with_retry()
+            await _init_vector_store()
             await _load_bm25_model()
 
             # Orphan-sweep before scanner starts — card #101.
@@ -3075,10 +3121,10 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                         "Token broker added to oauth_context for management API"
                     )
 
-                # Initialize Qdrant collection before starting background tasks
-                logger.info("Initializing Qdrant collection...")
+                # Open the vector store (Qdrant or Lance) before starting background tasks
+                logger.info("Initializing the vector store...")
 
-                await _init_qdrant_collection_with_retry()
+                await _init_vector_store()
                 await _load_bm25_model()
 
                 # Orphan-sweep before scanners spawn — card #101. Runs once
@@ -3417,7 +3463,10 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                     _deferred_oidc_setup, tg, oidc_setup, oidc_attempt
                 )
             _vector_sync_state.eviction_task_group = tg
-            async with _mcp_session_with_login_flow(app):
+            async with (
+                _lance_maintenance(),
+                _mcp_session_with_login_flow(app),
+            ):
                 try:
                     yield
                 finally:
@@ -3514,6 +3563,19 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         for name, status in _readiness_cache.snapshot().items():
             checks[name] = status.detail
 
+        # Lance index preload (ADR-047): GATING while it runs, in memory only.
+        # "not ready" until it finished, failed or reached its time limit.
+        if settings.vector_backend == "lance":
+            from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+                preload_state,
+            )
+
+            state = preload_state()
+            if state is not None:
+                checks["lance_preload"] = state
+                if state == "pending":
+                    is_ready = False
+
         status_code = 200 if is_ready else 503
         return JSONResponse(
             {
@@ -3558,6 +3620,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             "/webhooks/nextcloud will return 404; vector sync relies on the "
             "polling scanner. Set WEBHOOK_SECRET to enable webhook-driven sync."
         )
+
+    # Which vector store the server uses (Deck #2699): only with vector sync
+    # and VECTOR_STORE_STATUS_TOKEN set; bearer-protected; no probe calls it.
+    from nextcloud_mcp_server.api.vector_store_status import (  # noqa: PLC0415
+        vector_store_status_routes,
+    )
+
+    routes.extend(vector_store_status_routes(settings))
 
     # Add management API endpoints for Nextcloud PHP app
     # Tier 1: Public endpoints (no auth required)

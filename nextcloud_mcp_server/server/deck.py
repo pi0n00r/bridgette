@@ -12,14 +12,20 @@
 # AI-NOTICE:Contact=https://AImends.bajaj.com/
 
 import logging
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Final, Literal, cast
 
 import anyio
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import (
+    ResourceNotFoundError,
+    ToolError,
+)
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.comments import (
     COMMENT_MAX_LENGTH,
@@ -50,7 +56,8 @@ from nextcloud_client.models.sharing import ShareType
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import require_capability, unmet_capability
 from nextcloud_mcp_server.context import get_client
-from nextcloud_mcp_server.links import with_links
+from nextcloud_mcp_server.errors import error_code_for_status
+from nextcloud_mcp_server.links import attach_urls, with_links
 from nextcloud_mcp_server.models.deck import (
     AttachFileResponse,
     AttachmentOperationResponse,
@@ -59,10 +66,12 @@ from nextcloud_mcp_server.models.deck import (
     CardCommentOperationResponse,
     CardCommentResponse,
     CardOperationResponse,
+    CardsByDueDateResponse,
     CreateBoardResponse,
     CreateCardResponse,
     CreateLabelResponse,
     CreateStackResponse,
+    DueCardRow,
     LabelOperationResponse,
     ListAttachmentsResponse,
     ListBoardsResponse,
@@ -339,7 +348,7 @@ def _comment_http_error(
         )
 
     logger.warning("Deck comment error (%s while %s): %s", status, phrase, reason)
-    return MCPError(code=-32603, message=reason)
+    return MCPError(code=error_code_for_status(status), message=reason)
 
 
 def _partial_split_error(error: PartialSplitCommentError) -> MCPError:
@@ -393,7 +402,7 @@ def _partial_split_error(error: PartialSplitCommentError) -> MCPError:
         total_parts,
         posted_ids,
     )
-    return MCPError(code=-32603, message=message)
+    return MCPError(code=INTERNAL_ERROR, message=message)
 
 
 async def _post_split_comment(
@@ -598,6 +607,31 @@ async def _archived_cards_by_stack(
     return {
         stack.id: cast(list[DeckCard], stack.cards or []) for stack in archived_stacks
     }
+
+
+async def _get_enriched_stack(
+    client: NextcloudClient, board_id: int, stack_id: int
+) -> DeckStack | None:
+    """Return stack ``stack_id`` from the board-level listing, or ``None``.
+
+    Deck's single-stack endpoint (``GET .../stacks/{stackId}``) returns cards
+    without their labels or comment counts; only the board-level listing
+    enriches them. So the single-stack tools read the whole board's stacks
+    (one request) and pick the stack. An unset ``cards`` becomes an empty
+    list. Raises no not-found error: each caller maps ``None`` to its own.
+    """
+    for stack in await client.deck.get_stacks(board_id):
+        if stack.id == stack_id:
+            if stack.cards is None:
+                stack.cards = []
+            return stack
+    return None
+
+
+def _stack_not_on_board(board_id: int, stack_id: int) -> ToolError:
+    return ToolError(
+        f"Stack {stack_id} is not on board {board_id}; check the board and stack ids."
+    )
 
 
 async def _find_card_stack_id(
@@ -895,6 +929,12 @@ async def deck_get_stack(
     Cards are returned as compact summaries by default. See
     deck_get_stacks for the shared parameter semantics.
 
+    With include_cards=True the tool reads the board-level stack listing
+    (one request for the whole board, the only endpoint that returns cards
+    with their labels and comment counts) and picks the stack, so its
+    network cost matches deck_get_stacks. With include_cards=False it reads
+    only the stack itself.
+
     Args:
         board_id: The ID of the board
         stack_id: The ID of the stack
@@ -920,17 +960,25 @@ async def deck_get_stack(
         stack = next((s for s in archived if s.id == stack_id), None)
         if stack is None:
             # findAllArchived returns every stack, so this is defensive;
-            # fall back to the active endpoint for the stack metadata.
-            stack = await client.deck.get_stack(board_id, stack_id)
+            # fall back to the board-level listing for the stack metadata.
+            stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            raise _stack_not_on_board(board_id, stack_id)
     else:
         # Active stack always needed (for metadata + open cards); fetch the
         # archived cards concurrently when status="all" needs both sets.
-        stack_holder: list[DeckStack] = []
+        # With cards, read the board-level listing: the single-stack endpoint
+        # returns cards without labels or comment counts (issue #2291).
+        stack_holder: list[DeckStack | None] = []
         archived_by_stack: dict[int, list[DeckCard]] = {}
         merge_archived = include_cards and status == "all"
 
         async def _get_active() -> None:
-            stack_holder.append(await client.deck.get_stack(board_id, stack_id))
+            if include_cards:
+                found = await _get_enriched_stack(client, board_id, stack_id)
+            else:
+                found = await client.deck.get_stack(board_id, stack_id)
+            stack_holder.append(found)
 
         async def _get_archived() -> None:
             archived_by_stack.update(await _archived_cards_by_stack(client, board_id))
@@ -940,7 +988,11 @@ async def deck_get_stack(
             if merge_archived:
                 tg.start_soon(_get_archived)
 
+        # Raised after the task group exits so the caller sees a plain
+        # ToolError rather than one wrapped in an ExceptionGroup.
         stack = stack_holder[0]
+        if stack is None:
+            raise _stack_not_on_board(board_id, stack_id)
         extra = archived_by_stack.get(stack_id)
         if extra:
             _append_archived_cards(stack, extra)
@@ -1033,11 +1085,14 @@ async def deck_get_cards(
 ) -> ListCardsResponse:
     """Get all cards in a Nextcloud Deck stack.
 
-    Cards are returned as compact summaries by default. Filtering and
-    projection are applied client-side after the API returns the full
-    stack, so they reduce the tokens the caller sees but not network
-    bandwidth — network-wise this tool is equivalent to
-    deck_get_stack(include_cards=True).
+    Cards are returned as compact summaries by default. The tool reads the
+    board-level stack listing (one request for the whole board, the only
+    endpoint that returns cards with their labels and comment counts) and
+    picks the stack, so its network cost matches deck_get_stacks. Filtering
+    and projection are applied client-side, so they reduce the tokens the
+    caller sees but not network bandwidth. An unknown stack_id raises an
+    error, except with status="archived", which reads only the archived
+    listing and returns no cards for it.
 
     Args:
         board_id: The ID of the board
@@ -1064,9 +1119,14 @@ async def deck_get_cards(
     archived_cards: list[DeckCard] = []
     need_active = status != "archived"
     need_archived = status in _ARCHIVED_STATUSES
+    stack_found = True
 
     async def _get_active() -> None:
-        stack = await client.deck.get_stack(board_id, stack_id)
+        nonlocal stack_found
+        stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            stack_found = False
+            return
         active_cards.extend(cast(list[DeckCard], stack.cards or []))
 
     async def _get_archived() -> None:
@@ -1078,6 +1138,10 @@ async def deck_get_cards(
             tg.start_soon(_get_active)
         if need_archived:
             tg.start_soon(_get_archived)
+
+    # Raised after the task group exits so the caller sees a plain ToolError.
+    if not stack_found:
+        raise _stack_not_on_board(board_id, stack_id)
 
     cards = _shape_cards(
         active_cards + archived_cards,
@@ -1110,6 +1174,8 @@ async def deck_get_board_overview(
     the token-efficient way to view board *state*. It intentionally omits
     the board-management fields (ACL, user list, full label objects) that
     deck_get_board exposes. Reach for deck_get_board when you need those.
+    For due-date questions ("what is overdue?", "what is due this week?")
+    use deck_get_cards_by_due_date, which looks across all boards at once.
 
     Args:
         board_id: The ID of the board
@@ -1182,6 +1248,232 @@ async def deck_get_board_overview(
         stacks=stack_overviews,
         total_cards=total_cards,
     )
+
+
+# Size budget for deck_get_cards_by_due_date, in UTF-8 bytes: the whole
+# serialized text must stay below this. Astrolabe cuts a tool result at 8,000
+# (its MAX_TOOL_RESULT_CHARS, applied with strlen/substr, so bytes). The SDK
+# sends non-ASCII unescaped, so a character can take 2-4 bytes; counting bytes
+# also keeps the text under 7,500 characters. The 500-byte margin covers
+# clients that count differently.
+_DUE_RESULT_MAX_BYTES: Final = 7500
+_DUE_DEFAULT_LIMIT: Final = 25
+_DUE_MAX_LIMIT: Final = 50
+# Boards read at once. Each get_stacks costs Deck 1-3 comment queries per card
+# (Deck card #2100), so the fan-out is bounded.
+_DUE_BOARD_CONCURRENCY: Final = 4
+_DUE_TITLE_MAX: Final = 100
+_DUE_CONTEXT_TITLE_MAX: Final = 40
+
+
+def _cap_text(text: str, max_length: int) -> str:
+    """Cut ``text`` to ``max_length`` characters plus "…" when it is longer."""
+    return text if len(text) <= max_length else text[:max_length] + "…"
+
+
+def _parse_bound(value: str, name: str) -> datetime:
+    """Parse an ISO 8601 datetime bound; it must carry an explicit offset.
+
+    A naive value is rejected rather than read as UTC: a silent guess shifts
+    the range by the user's offset (see Deck card #874).
+    """
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ToolError(
+            f"{name} must be an ISO 8601 datetime with a UTC offset "
+            f"(for example 2027-01-04T00:00:00+01:00), got {value!r}"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ToolError(
+            f"{name} has no UTC offset: {value!r}. Pass it with an explicit "
+            "offset, for example 2027-01-04T00:00:00+01:00"
+        )
+    return parsed
+
+
+def _as_utc(value: datetime) -> datetime:
+    # Deck sends due dates with an offset; a naive one is read as UTC so the
+    # comparison with the aware bounds cannot raise.
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _serialized_length(result: CardsByDueDateResponse) -> int:
+    """Length in UTF-8 bytes of the tool's text content as the MCP SDK sends it.
+
+    The SDK's ``_convert_to_content`` dumps a returned model with
+    ``pydantic_core.to_json(result, fallback=str)``: compact JSON from the
+    model's own serializer, which is what ``model_dump_json()`` produces
+    (the unit tests check the two agree). Non-ASCII characters are sent
+    unescaped, so the byte length, which Astrolabe's cut counts, can be
+    larger than the character length.
+    """
+    return len(result.model_dump_json().encode())
+
+
+def _due_note(omitted: int, total: int) -> str:
+    return (
+        f"{omitted} of {total} matching cards were left out to keep the result "
+        "small; the earliest-due ones are shown. Narrow the query with a "
+        "smaller due_after/due_before range or with assigned_to."
+    )
+
+
+def _fit_due_rows(result: CardsByDueDateResponse, rows: list[DueCardRow]) -> None:
+    """Fill ``result.cards`` with the leading ``rows`` that fit the size budget.
+
+    Rows are added earliest due first. The candidate is measured with its
+    card links filled in (``@with_links`` adds them only after the tool
+    returns) and its note, so the measure is the text the client receives.
+    At least one row is always kept: its text fields are capped.
+    """
+    _set_due_rows(result, rows)
+    attach_urls(result)
+    kept = 0
+    for count in range(1, len(rows) + 1):
+        _set_due_rows(result, rows[:count])
+        if count > 1 and _serialized_length(result) > _DUE_RESULT_MAX_BYTES:
+            break
+        kept = count
+    _set_due_rows(result, rows[:kept])
+
+
+def _set_due_rows(result: CardsByDueDateResponse, rows: list[DueCardRow]) -> None:
+    result.cards = rows
+    result.returned = len(rows)
+    result.omitted = result.total - len(rows)
+    result.note = _due_note(result.omitted, result.total) if result.omitted else None
+
+
+@require_scopes("deck.read")
+@with_links
+@instrument_tool
+async def deck_get_cards_by_due_date(
+    ctx: Context,
+    due_before: str | None = None,
+    due_after: str | None = None,
+    assigned_to: str | None = None,
+    limit: int = _DUE_DEFAULT_LIMIT,
+) -> CardsByDueDateResponse:
+    """Find open Deck cards by due date across ALL boards in one call.
+
+    Use this for due-date questions: "what is overdue?", "what is due this
+    week?", "what is due before Friday?", "what's due on my boards?". It
+    looks across every board the user can access, so do not read the boards
+    one by one with deck_get_board_overview or deck_get_cards: those
+    per-board tools are for reading a board's state, not for due dates.
+
+    With no bounds it returns everything overdue (due before now). Compute
+    the bounds from today's date in the user's time zone and pass them with
+    that zone's UTC offset. The range is ``[due_after, due_before)``. For
+    "due this week", pass the start of the user's week as ``due_after`` and
+    the start of next week as ``due_before``.
+
+    Only open cards are listed: done, archived and deleted cards, cards
+    without a due date, and cards on archived or deleted boards are left
+    out. Rows are sorted by due date, earliest first, and carry the board
+    and column (``stackTitle``) the card sits in, ``overdue`` (the due time
+    has passed) and a deep link. ``total`` counts every match. When the
+    result is cut (``limit`` or the response-size budget, so ``returned``
+    can be lower than ``limit``), ``omitted`` and ``note`` say how many were
+    left out. Boards that could not be read are named in
+    ``failed_board_ids``.
+
+    Args:
+        due_before: ISO 8601 datetime with a UTC offset, for example
+            2027-01-04T00:00:00+01:00. Only cards due before it. Default:
+            now (everything overdue).
+        due_after: ISO 8601 datetime with a UTC offset. Only cards due at
+            or after it. Must be earlier than due_before.
+        assigned_to: If set, only cards assigned to this user UID.
+        limit: Most rows to return, 1-50 (default 25). The size budget can
+            return fewer.
+    """
+    if not 1 <= limit <= _DUE_MAX_LIMIT:
+        raise ToolError(f"limit must be between 1 and {_DUE_MAX_LIMIT}, got {limit}")
+    now = datetime.now(timezone.utc)
+    upper = _parse_bound(due_before, "due_before") if due_before else now
+    lower = _parse_bound(due_after, "due_after") if due_after else None
+    if lower is not None and lower >= upper:
+        raise ToolError(
+            f"due_after ({lower.isoformat()}) must be earlier than due_before "
+            f"({upper.isoformat()})"
+        )
+    upper_utc = upper.astimezone(timezone.utc)
+    lower_utc = lower.astimezone(timezone.utc) if lower is not None else None
+
+    client = await get_client(ctx)
+    boards = [
+        b for b in await client.deck.get_boards() if not b.archived and not b.deletedAt
+    ]
+
+    stacks_by_board: dict[int, list[DeckStack]] = {}
+    failed: list[int] = []
+    limiter = anyio.CapacityLimiter(_DUE_BOARD_CONCURRENCY)
+
+    async def _read_board(board_id: int) -> None:
+        async with limiter:
+            try:
+                stacks_by_board[board_id] = await client.deck.get_stacks(board_id)
+            except Exception:
+                # Fail open per board: one unreadable board must not hide the
+                # due cards on all the others. The board is named in the
+                # result so the caller knows the answer is partial.
+                logger.warning(
+                    "Could not read the stacks of Deck board %s",
+                    board_id,
+                    exc_info=True,
+                )
+                failed.append(board_id)
+
+    async with anyio.create_task_group() as tg:
+        for board in boards:
+            tg.start_soon(_read_board, board.id)
+
+    rows: list[tuple[datetime, int, int, DueCardRow]] = []
+    for board in boards:
+        for stack in stacks_by_board.get(board.id, []):
+            if stack.deletedAt:
+                continue
+            # get_stacks leaves archived cards out at the SQL level; the
+            # "open" filter also drops done cards (Deck's done flag only).
+            cards = _filter_cards(
+                cast(list[DeckCard], stack.cards or []),
+                status="open",
+                label=None,
+                assigned_to=assigned_to,
+            )
+            for card in cards:
+                if card.deletedAt or card.duedate is None:
+                    continue
+                due = _as_utc(card.duedate)
+                if due >= upper_utc or (lower_utc is not None and due < lower_utc):
+                    continue
+                row = DueCardRow(
+                    id=card.id,
+                    title=_cap_text(card.title, _DUE_TITLE_MAX),
+                    boardId=board.id,
+                    boardTitle=_cap_text(board.title, _DUE_CONTEXT_TITLE_MAX),
+                    stackId=stack.id,
+                    stackTitle=_cap_text(stack.title, _DUE_CONTEXT_TITLE_MAX),
+                    duedate=due,
+                    overdue=due < now,
+                )
+                rows.append((due, board.id, card.id, row))
+    rows.sort(key=lambda r: r[:3])
+
+    result = CardsByDueDateResponse(
+        total=len(rows),
+        returned=0,
+        omitted=len(rows),
+        due_before=upper.isoformat(timespec="seconds"),
+        due_after=lower.isoformat(timespec="seconds") if lower is not None else None,
+        failed_board_ids=sorted(failed),
+    )
+    _fit_due_rows(result, [r[3] for r in rows[:limit]])
+    return result
 
 
 @require_scopes("deck.read")
@@ -1959,7 +2251,7 @@ async def deck_get_card_comments(
         raise _comment_http_error(e, operation="list", card_id=card_id) from e
     except RequestError as e:
         raise MCPError(
-            code=-32603,
+            code=INTERNAL_ERROR,
             message=(f"Network error listing comments on card {card_id}: {e}"),
         ) from e
     shaped = _shape_comments(
@@ -2037,7 +2329,7 @@ async def deck_create_card_comment(
             raise _comment_http_error(e, operation="create", card_id=card_id) from e
         except RequestError as e:
             raise MCPError(
-                code=-32603,
+                code=INTERNAL_ERROR,
                 message=(f"Network error creating a comment on card {card_id}: {e}"),
             ) from e
         return CardCommentResponse(comment=comment)
@@ -2081,7 +2373,7 @@ async def deck_update_card_comment(
         ) from e
     except RequestError as e:
         raise MCPError(
-            code=-32603,
+            code=INTERNAL_ERROR,
             message=(
                 f"Network error updating comment {comment_id} on card {card_id}: {e}"
             ),
@@ -2111,7 +2403,7 @@ async def deck_delete_card_comment(
         ) from e
     except RequestError as e:
         raise MCPError(
-            code=-32603,
+            code=INTERNAL_ERROR,
             message=(
                 f"Network error deleting comment {comment_id} on card {card_id}: {e}"
             ),
@@ -2264,6 +2556,27 @@ async def deck_delete_attachment(
     )
 
 
+def _deck_not_found(kind: str, object_id: int) -> ResourceNotFoundError:
+    # Deck answers 403, not 404, for a board that does not exist, so that it
+    # does not reveal whether it exists. One message for both refusals.
+    return ResourceNotFoundError(f"Deck {kind} {object_id} not found or not accessible")
+
+
+@contextmanager
+def _deck_lookup(kind: str, object_id: int) -> Generator[None]:
+    """Map a 403 or 404 from Deck to ResourceNotFoundError (-32602).
+
+    Network errors and every other status propagate, so the SDK reports them
+    as its generic internal error (-32603).
+    """
+    try:
+        yield
+    except HTTPStatusError as e:
+        if e.response.status_code in (403, 404):
+            raise _deck_not_found(kind, object_id) from None
+        raise
+
+
 def configure_deck_tools(mcp: MCPServer):
     """Configure Nextcloud Deck tools and resources for the MCP server."""
 
@@ -2289,7 +2602,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        board = await client.deck.get_board(board_id)
+        with _deck_lookup("board", board_id):
+            board = await client.deck.get_board(board_id)
         return board.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks")
@@ -2301,7 +2615,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        stacks = await client.deck.get_stacks(board_id)
+        with _deck_lookup("board", board_id):
+            stacks = await client.deck.get_stacks(board_id)
         return [stack.model_dump() for stack in stacks]
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}")
@@ -2313,7 +2628,10 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        stack = await client.deck.get_stack(board_id, stack_id)
+        with _deck_lookup("stack", stack_id):
+            stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            raise _deck_not_found("stack", stack_id)
         return stack.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}/cards")
@@ -2325,7 +2643,10 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        stack = await client.deck.get_stack(board_id, stack_id)
+        with _deck_lookup("stack", stack_id):
+            stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            raise _deck_not_found("stack", stack_id)
         if stack.cards:
             return [card.model_dump() for card in stack.cards]
         return []
@@ -2339,7 +2660,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        card = await client.deck.get_card(board_id, stack_id, card_id)
+        with _deck_lookup("card", card_id):
+            card = await client.deck.get_card(board_id, stack_id, card_id)
         return card.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/labels")
@@ -2351,7 +2673,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        board = await client.deck.get_board(board_id)
+        with _deck_lookup("board", board_id):
+            board = await client.deck.get_board(board_id)
         return [label.model_dump() for label in (board.labels or [])]
 
     @mcp.resource("nc://Deck/boards/{board_id}/labels/{label_id}")
@@ -2363,7 +2686,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        label = await client.deck.get_label(board_id, label_id)
+        with _deck_lookup("label", label_id):
+            label = await client.deck.get_label(board_id, label_id)
         return label.model_dump()
 
     # Read Tools (converted from resources)
@@ -2402,6 +2726,11 @@ def configure_deck_tools(mcp: MCPServer):
         title="Get Deck Board Overview",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )(deck_get_board_overview)
+
+    mcp.tool(
+        title="Find Deck Cards by Due Date",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )(deck_get_cards_by_due_date)
 
     mcp.tool(
         title="Get Deck Card",

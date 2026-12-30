@@ -225,6 +225,12 @@ TOKEN_ENCRYPTION_KEY=<fernet-key>
 | `DATABASE_POOL_SIZE` | Deprecated, no-op | Was per-pod SQLAlchemy pool size for the Postgres backend. The engine now uses `NullPool` (one fresh psycopg connection per checkout) to avoid cross-event-loop crashes under anyio TaskGroups — see [ADR-026 § Connection pool](ADR-026-pluggable-database-backend.md). Still accepted for backward compatibility; setting it has no effect. |
 | `DATABASE_MAX_OVERFLOW` | Deprecated, no-op | Was per-pod burst connection cap on top of `DATABASE_POOL_SIZE`. Now ignored (see above). |
 
+**Set `DATABASE_URL` or `TOKEN_STORAGE_DB` if MCP clients sign in through the
+server's OAuth proxy.** The store also records which client each refresh token belongs to. With the
+tempfile fallback every restart loses that record and reopens the 30-day window
+in which a refresh token without one is accepted and claimed by the first client
+that uses it. See [ADR-023 § 6](ADR-023-oauth-as-proxy.md#6-refresh-tokens-are-bound-to-their-client).
+
 **TLS is configured in the URL, not via env vars.** The server uses
 psycopg3 (libpq) for both the app engine and the procrastinate queue and
 hands `DATABASE_URL` through untouched, so add libpq parameters directly to
@@ -402,6 +408,7 @@ The server exposes two Kubernetes probe endpoints:
 
 - `GET /health/live` — liveness. Returns `200` whenever the process is running. It does **not** check external dependencies, so it never restarts the Pod on an upstream blip.
 - `GET /health/ready` — readiness. Gates **only** on local configuration (`NEXTCLOUD_HOST` set, auth mode configured). External-dependency reachability (Nextcloud `status.php`, Qdrant `/readyz`) is reported in the response body for observability but is **non-gating**.
+  With `VECTOR_BACKEND=lance` it also answers 503 while the Lance index preload runs (`checks.lance_preload: pending`), read from memory; see `LANCE_PRELOAD_TIMEOUT_SECONDS`.
 
 > **Why non-gating (Deck #302):** the server typically runs as a single replica per tenant. If readiness failed whenever Nextcloud or Qdrant had a transient blip, the only Pod would be pulled from its Service, leaving the gateway with no upstream — turning a *degraded* dependency into a *total* outage and dropping every MCP client's streamable-HTTP session. Dependency health is instead refreshed by a background loop and cached, so the probe path performs no external I/O.
 
@@ -637,6 +644,383 @@ name or delete the collection and restart, or old documents stay matched by the
 old stems. Every process that writes or searches the index (server and ingest
 workers) must use the same value.
 
+### Vector store backend — `VECTOR_BACKEND`
+
+`VECTOR_BACKEND` selects the store that holds the search index: `qdrant` (the
+default) or `lance`. Any other value stops startup with an error naming the
+setting. The store protocol behind it is described in
+[ADR-047](ADR-047-vector-store-protocol.md).
+
+#### Lance — `VECTOR_BACKEND=lance`
+
+Lance keeps the index in a folder on the server's local disk or on
+S3-compatible object storage. Storage with conditional writes commits
+directly; storage that ignores or does not support them commits through the
+Postgres commit store (`LANCE_COMMIT=postgres`, below). It
+needs the `lance` extra (`pip install "nextcloud-mcp-server[lance]"`);
+without it, startup fails with a message naming the extra. Lance stores
+image vectors but does not search them, and does not offer DBSF fusion (such a
+search answers 422 `unsupported_by_store`).
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `LANCE_TABLE_URI` | — (required) | Where the tables live: a local path, a `file://` URI or an `s3://bucket/prefix` URI. Each collection is `<uri>/<collection>.lance`. Any other scheme stops startup. |
+| `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | When a search's filter allows at most this many rows, the store scans them exactly instead of using the vector index. Provisional: 1000 is to be measured on object storage. |
+| `LANCE_NPROBES` | `auto` | Minimum index partitions probed when the vector index is used. `auto` is ceil(partitions / 5) of the built index, at least 1 (7 for 32 partitions); the store reads the partition count from the index itself, so an index built elsewhere or with other settings is probed correctly. A positive integer sets it. Provisional, see *Index defaults*. |
+| `LANCE_SEARCH_CANDIDATES` | `40` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
+| `LANCE_WRITE_BATCH_MAX_ROWS` | `1000` | Chunks per `upsert_chunks` call when the processor writes a document. Each call is at least one commit, so a document of N chunks takes ceil(N / 1000) upsert commits. It also caps the rows of a batch the store's writer shares among calls that wait for a running commit. Must be a positive integer. |
+| `LANCE_WRITE_CONFLICT_ROUNDS` | `5` | Commits one payload update step may make on Lance when other processes write the same table at the same time. A payload update whose values come from a read (a JSON payload key, or rows chosen by a filter) never replays its old values after a commit conflict: it reads again and commits anew, up to this many commits, and then fails its callers. Must be a positive integer. Ignored by Qdrant. |
+| `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
+| `LANCE_VECTOR_INDEX_PARTITIONS` | `auto` | IVF partitions of the vector index. `auto` is resolved from the table's row count when the index is built: the power of two nearest to rows / 3072, at least 16 and at most 4096 (32 for about 100,000 rows, 256 for about a million). A positive integer sets it. For `IVF_PQ` the number of sub-vectors is the largest divisor of the dimension that is at most dimension / 8 (128 for 1024 dimensions). Provisional, see *Index defaults*. |
+| `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
+| `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
+| `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. |
+| `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
+| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the API server's store loads its indexes into its session cache, in the background, in a fixed order: `keyword` (used by every hybrid search), the vector index (when one exists), `excerpt` and `file_path`. Each index is loaded on its own: a failure is logged and the next index is still loaded, and one log line names the loaded and missing indexes. `checks.lance_preload` ends `done` (every index loaded), `partial` (some failed), `failed` (none loaded) or `timed_out`, and each of them is ready. Meanwhile the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. The ingest `worker` opens the store at start (its checks still stop it) but does not preload: it only writes. |
+| `LANCE_COMMIT` | `auto` | `auto`, `conditional` or `postgres`; see *Commit method and probe* and *Postgres commit store*. |
+| `LANCE_VERSION_STORE_DSN` | `DATABASE_URL` when it is a PostgreSQL URL | The PostgreSQL database of the commit store. A SQLAlchemy driver tag (`postgresql+psycopg://`) is removed. Needs the `postgres` extra. |
+
+##### Postgres commit store — `LANCE_COMMIT=postgres`
+
+Lance commits a version by creating its manifest only if it does not exist.
+Storage that ignores that condition (or answers 501) can lose a commit when
+two writers race. With `LANCE_COMMIT=postgres` each version is claimed with a
+unique row in PostgreSQL instead, and only the claimed manifest is copied
+into place. It works on any storage (a local folder, MinIO, AWS S3 or any
+S3-compatible service) and through PgBouncer in transaction mode: no prepared
+statements and no session state are used.
+
+- **Database.** `LANCE_VERSION_STORE_DSN`, or `DATABASE_URL` when that is a
+  PostgreSQL URL. When neither is, a `postgres` start fails naming both.
+  Without psycopg it fails naming the `postgres` extra
+  (`pip install "nextcloud-mcp-server[lance,postgres]"`).
+- **Tables.** The startup migrations create them in `DATABASE_URL`. When
+  `LANCE_VERSION_STORE_DSN` names another database, run
+  `nextcloud-mcp-server db upgrade --database-url <that URL>` first; startup
+  fails naming that command when the tables are missing.
+- **`auto`.** A new table on storage the probe finds *ignores* or *not
+  supported* gets `postgres` when a version store is set; without one,
+  startup fails naming `LANCE_VERSION_STORE_DSN`. An *unclear* probe still
+  chooses nothing. An existing table follows the method it records
+  (`nextcloud_mcp.commit_method`); a server resolving another method refuses
+  to write to it, and a `postgres` table is never opened without a version
+  store. With `postgres` set, no probe runs.
+- **Writes must be safe to repeat.** When the database connection drops after
+  a claim, a write can be committed although its call reported an error.
+  Every write the store makes can be repeated without duplicates (upserts on
+  the primary key, deletes by predicate, metadata replacement), so a caller
+  may simply retry.
+- **Back up and restore the database and the bucket together.** The version
+  rows and the table folder are one table. A database restored to an older
+  point than the bucket hands out version numbers again, and the commits that
+  follow overwrite the newer manifests. Restore both to the same point, or
+  build the index again.
+- **A removed table folder.** When the folder of a registered table holds no
+  manifest any more, its registry row is retired (its rows are kept) and a
+  new table with a new id is created. A folder whose recorded table id
+  differs from the registry's stops startup.
+
+Example for S3-compatible storage without conditional writes:
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=s3://my-bucket/index
+LANCE_ENDPOINT=https://s3.example.com
+LANCE_ACCESS_KEY_ID=...
+LANCE_SECRET_ACCESS_KEY=...
+LANCE_COMMIT=auto            # or postgres, to skip the probe
+DATABASE_URL=postgresql+psycopg://mcp:secret@pgbouncer:6432/mcp
+# LANCE_VERSION_STORE_DSN=postgresql://lance:secret@pg:5432/lance  # optional
+```
+
+Used only with an `s3://` table:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `LANCE_ENDPOINT` | — | Endpoint URL (for MinIO and other S3-compatible storage). An `http://` endpoint also allows plain HTTP. |
+| `LANCE_REGION` | — | Region of the bucket. |
+| `LANCE_ACCESS_KEY_ID` / `LANCE_SECRET_ACCESS_KEY` | — | Fixed keys. Set both or neither. |
+| `LANCE_PATH_STYLE` | `false` | Path-style addressing (`http://host/bucket/key`), as MinIO usually needs. |
+| `LANCE_S3_UNSIGNED_PAYLOAD` | `false` | Sends `aws_unsigned_payload=true`: request bodies are not hashed into the signature. |
+
+All of them reach Lance through one `storage_options` dict, and the probe
+client uses the same settings and the same login.
+
+**Credentials.** With both `LANCE_*` keys set, Lance and the probe use them.
+With neither, login is left to the standard AWS credential chain (for example
+web identity from `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`, renewed by
+Lance). Because that chain reads `AWS_ACCESS_KEY_ID` /
+`AWS_SECRET_ACCESS_KEY` first, and those may belong to another service such
+as the Bedrock provider, **startup fails when either `AWS_*` key is set
+without the `LANCE_*` keys**: set `LANCE_ACCESS_KEY_ID` and
+`LANCE_SECRET_ACCESS_KEY`, or remove the `AWS_*` keys.
+
+**Redirects.** A read may be answered with a redirect (HTTP 307); Lance
+follows it for reads.
+
+**Commit method and probe.** Lance commits to `s3://` with put-if-absent and
+trusts the storage to honour it. So before a table is created (`auto`), or at
+every start (`conditional`), the server writes a new object
+`<table uri>/_probe/<random uuid>` with `If-None-Match: *` and tries the same
+create again. A refusal with 412 means the storage honours conditional writes.
+An accepted second create, or a 501, stops startup. Any other answer (409, a
+5xx, a timeout, a network or login error) stops startup without choosing a
+method and without creating a table. The probe deletes only its own object; a
+failed clean-up is only logged. An existing table follows the commit method it
+records; a local folder never probes.
+
+**Memory.** The store keeps one Lance session for its lifetime, so the index
+and metadata caches survive between searches. The defaults (512 MiB and
+64 MiB) are meant for a 1 GiB pod. Measured for about 100,000 chunks of 1024
+dimensions, the indexes take about 190 MB of real memory (mostly the
+full-text indexes), and the process about 540 MB after the preload and about
+620 MB after 150 searches. The cap is not the real memory: pylance 15 counts
+the PQ codebook (1 MiB for 1024 dimensions) once for every cached partition,
+about 2.5 MB per partition in total, so with the default 32 partitions the
+vector index needs a cap of about 96 MB to stay fully cached. Tables larger
+than about 100,000 chunks were not tested, and a table of about a million
+chunks does not fit a 1 GiB pod. To keep more of a
+large vector index in memory, raise `LANCE_INDEX_CACHE_SIZE_BYTES` together
+with the pod's memory limit, leaving at least about 600 MiB for the rest of
+the process.
+
+**Index defaults.** `LANCE_VECTOR_INDEX_PARTITIONS=auto`, the PQ sub-vector
+rule, `LANCE_NPROBES=auto` and `LANCE_SEARCH_CANDIDATES=40` are provisional,
+until a quantization benchmark decides the final index type and compression.
+For about 100,000 chunks of 1024 dimensions (32 partitions, 7 searched, 40
+candidates) they measured recall@10 of 0.993; larger tables were not tested.
+
+The numeric settings must be positive integers (`LANCE_SEARCH_CANDIDATES` may
+be `0`; `LANCE_NPROBES` and `LANCE_VECTOR_INDEX_PARTITIONS` may be `auto`). `LANCE_*` settings set while `VECTOR_BACKEND=qdrant` are ignored with
+a warning.
+
+**Maintenance: compaction, index updates and version cleanup.** Deleting a
+document only marks its rows as deleted; its text stays in the table's files
+until maintenance rewrites them and removes the old versions. Maintenance
+runs these steps, in this order:
+
+1. open the table (a `postgres` table first completes a version a writer
+   claimed but did not finish; if that fails, nothing is removed);
+2. compact the files, rewriting every fragment with a deleted row;
+3. add new rows to the existing full-text, scalar and vector indexes (no
+   retraining);
+4. on a `postgres` table, remove the version rows older than
+   `LANCE_VERSION_RETENTION` (never the latest);
+5. remove the files of the versions older than `LANCE_VERSION_RETENTION`.
+   Files left by a write that never committed are removed only once Lance
+   considers them at least 7 days old. When the storage refuses deletes, the
+   cleanup is tried up to 3 times, then the run fails.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LANCE_VERSION_RETENTION` | `1d` | Versions older than this are removed; the latest never is. |
+| `LANCE_MAINTENANCE_INTERVAL` | `1d` | How often the in-process schedule runs; `0` turns it off. |
+
+Both take a number of seconds or a number with `s`, `m`, `h` or `d`
+(`90s`, `30m`, `12h`, `1d`). An invalid value stops the server at startup
+(and makes the command exit 2).
+
+*Where it runs.* By default the server maintains its own table once per
+interval: in the ingest worker with `INGEST_QUEUE=postgres`, and in the API
+server otherwise. Every replica schedules it; a claim row in the server's
+database (`DATABASE_URL`) lets only one run at a time. The claim lasts 15
+minutes and the running process renews it every minute, so a crashed run
+blocks the next one for at most 15 minutes. The table is due when no success
+is recorded yet, or when the last success recorded in the database is at
+least one interval old, so a server that restarts often still maintains its
+table. After a failed run (or a run skipped because another one held the
+claim) the schedule waits 1 hour before it tries again; a restarted process
+may try once right away. **An API server with `INGEST_QUEUE=postgres` and
+no worker running never maintains its table.** Maintenance never runs inside
+`/health/ready`, and it never holds the store's write lock: writes keep
+committing while it runs.
+
+*From an external scheduler.* Set `LANCE_MAINTENANCE_INTERVAL=0` on the
+server and worker, and run the command as a scheduled job with the same
+`LANCE_*`, `VECTOR_BACKEND` and `DATABASE_URL` settings:
+
+```bash
+nextcloud-mcp-server vector-store maintain
+```
+
+The command runs whenever it is called (it does not check whether the table
+is due), but takes the same claim. Exit codes: `0` the table was maintained,
+or the run was skipped because another run holds the claim; `1` the run
+failed (deletes still failing after 3 tries included); `2` invalid usage or
+settings, for example a store other than Lance or an invalid
+`LANCE_VERSION_RETENTION`.
+
+The gauge `mcp_vector_store_maintenance_last_success_timestamp_seconds`
+(label `store`) exports the last success recorded in the database, from
+every server and worker process, so a run of the command shows up too.
+
+*How long deleted text stays in storage.*
+
+- **Storage that keeps no hidden versions** (a local folder, or a bucket
+  without versioning): about 2 days with the defaults (a daily run, versions
+  kept 1 day).
+- **A versioned bucket** with a lifecycle rule that permanently deletes
+  hidden (noncurrent) versions after 1 day: 3 to 4 days.
+- **Files left by a write that never committed** stay until Lance's 7-day
+  limit has passed and the next run has run: up to 7 days longer than above,
+  plus the lifecycle rule's delay on a versioned bucket.
+
+A versioned bucket keeps every removed file as a hidden version. **It needs a
+lifecycle rule that permanently deletes noncurrent versions**, or erased text
+stays in them; see your storage provider's documentation on lifecycle rules
+for noncurrent object versions. The server never lists or deletes hidden
+versions itself.
+
+**Building the indexes: `nextcloud-mcp-server vector-store build-index`.**
+An index build on a large table needs more memory than the server has, so it
+runs as a separate, short-lived job (for example a one-off or scheduled job
+with its own memory limit), never inside the API server or the worker. It
+reads the same `LANCE_*` settings and `VECTOR_BACKEND=lance`, opens the
+existing table directly, and needs neither the embedding provider nor the
+BM25 service. It resolves the commit method as the server does
+(`LANCE_COMMIT`, the method the table records, the version store's registry
+row and `LANCE_VERSION_STORE_DSN`), so a `postgres` table is opened and
+committed to through the commit store. It never creates a table, and never
+declares, registers or retires a table id in the version store.
+
+```bash
+nextcloud-mcp-server vector-store build-index                # missing text indexes, then the vector index
+nextcloud-mcp-server vector-store build-index --only text    # only the missing scalar and full-text indexes
+nextcloud-mcp-server vector-store build-index --only vector  # only the dense vector index
+```
+
+- The scalar and full-text indexes that exist are left alone; with none
+  missing, the text step logs that there was nothing to build.
+- The vector index is always rebuilt from the `LANCE_VECTOR_INDEX_*`
+  settings and replaces the previous one.
+- **A table too small to train the vector index is skipped.** Before the
+  build, the command counts the rows with a dense vector and compares the
+  count with the rows needed: the partition count the build uses (for
+  `auto`, from the table's row count) and, for a `PQ` type,
+  `2 ** LANCE_VECTOR_INDEX_NUM_BITS`, whichever is larger. Below that it
+  logs a warning with both numbers. Without `--only` it still builds the
+  text indexes and exits 0 (searches scan a small table anyway); with
+  `--only vector` it exits 1.
+- **Exit codes:** `0` every requested index was built (or the vector index
+  was skipped as too small, without `--only`); `1` a failure (no table, a
+  table that records another commit method than the settings resolve, a
+  `postgres` table without a version store (the message names
+  `LANCE_VERSION_STORE_DSN`), `--only vector` on a table
+  too small, a build error, or a commit conflict that outlasted the
+  retries); `2` invalid usage or settings (an unknown `--only` value, an
+  invalid `LANCE_*` setting, `VECTOR_BACKEND` not `lance`, or the `lance`
+  extra not installed).
+
+**When to run it.** At start the server builds the scalar and full-text
+indexes only on a table that holds no rows (a new table, or one left empty by
+a server that stopped before indexing it). On a table that holds rows and
+lacks any of them, the server builds nothing, logs one warning naming
+`vector-store build-index` and the missing index columns, and serves without
+them (searches scan). The server never builds the vector index. Run the
+command after the first bulk load, and again after many writes: rows written
+after a build are still found, by a scan beside the index, which gets slower
+as they accumulate.
+
+**Beside a running server.** The server keeps answering searches and
+committing writes during a build, and uses the new index on its next search
+without a restart. The command takes no lock a server's write waits on, and
+rows written during the build are found by search. When its index commit
+loses to a concurrent change (for example a compaction, or a second build),
+the command reopens the latest version and builds the vector index again, up
+to 3 attempts in all, then exits 1 with a message saying it can be run again.
+A failed build leaves the previous index in place.
+
+**Memory of the job.** Measured at one million rows: the vector index build
+peaked at 3.2 GB with `LANCE_VECTOR_INDEX_SAMPLE_RATE=64` (Lance's own
+default sample rate went past 4 GB), and the text index build at 0.8 GB.
+These figures were measured with an explicit partition count, before the
+`auto` default; the peak at other settings, `auto` partitions included, was
+not measured. Size the job's memory limit from them with headroom.
+
+Qdrant (the default; no `LANCE_*` setting):
+
+```bash
+VECTOR_BACKEND=qdrant
+QDRANT_URL=http://qdrant:6333
+```
+
+Lance on a local folder:
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=/app/data/lance
+# Optional, shown with their defaults:
+LANCE_EXACT_SCAN_MAX_ROWS=1000
+LANCE_NPROBES=200
+LANCE_VECTOR_INDEX_TYPE=IVF_PQ
+```
+
+Lance on MinIO (fixed keys):
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=s3://search-index/lance
+LANCE_ENDPOINT=http://minio:9000
+LANCE_REGION=us-east-1
+LANCE_PATH_STYLE=true
+LANCE_ACCESS_KEY_ID=example-access-key
+LANCE_SECRET_ACCESS_KEY=example-secret-key
+```
+
+Lance on S3 without a key (web identity from the standard variables, which
+the platform usually sets; no `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`):
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=s3://search-index/lance
+LANCE_REGION=eu-central-1
+AWS_ROLE_ARN=arn:aws:iam::123456789012:role/search-index
+AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/tokens/aws
+```
+
+### Which store the server uses — `GET /internal/vector-store/status`
+
+An internal endpoint for an operator or a control plane to ask which vector
+store the server uses and whether it answers.
+
+- **Access.** Set `VECTOR_STORE_STATUS_TOKEN` (a secret). The route is
+  registered only when `VECTOR_SYNC_ENABLED=true` **and** the token is set;
+  otherwise it does not exist and answers **404**. A request must carry
+  `Authorization: Bearer <token>` (compared with `hmac.compare_digest`); a
+  missing or wrong bearer gets **401** with an empty body.
+- **No store is built.** The endpoint reads only through a store the process
+  has already opened. It never creates a client, collection or table, runs no
+  setup (`ensure_ready`, provisioning, backfills), takes no store lock and
+  never starts a Lance preload. Before the store is opened (startup failed, or
+  nothing has used it yet) it answers `read: "error"`, `error: "StoreNotOpen"`.
+- **One bounded read.** With an opened store it makes one
+  `get_collection_metadata()` read, and the whole request stays within 5 s,
+  also when a Lance read blocks in a worker thread (the thread is abandoned,
+  not waited for, and the read is not retried).
+- **No probe calls it.** No Kubernetes probe, compose healthcheck or chart uses
+  it; `/health/ready` and `/health/live` still make no store call.
+
+The answer is always HTTP 200 with this JSON body:
+
+| Field | Value |
+| --- | --- |
+| `backend` | `"qdrant"` or `"lance"` (from `VECTOR_BACKEND`) |
+| `location` | Lance: `LANCE_TABLE_URI`; Qdrant: `QDRANT_URL` or `QDRANT_LOCATION`. URI userinfo, query string and fragment are stripped, so no key or secret appears. |
+| `collection` | The Qdrant collection name; `null` on Lance |
+| `read` | `"ok"`, `"error"` or `"timeout"` |
+| `error` | With `read: "error"`: the exception's class name, or `StoreNotOpen`. Otherwise `null`. Never an exception message. |
+| `elapsed_ms` | Duration of the store read in milliseconds (`0` when no store was open) |
+
+A table or collection removed after the store was opened gives
+`read: "error"` with the exception's class name; the endpoint does not
+recreate it.
+
+```bash
+VECTOR_STORE_STATUS_TOKEN=<a long random secret>
+curl -H "Authorization: Bearer $VECTOR_STORE_STATUS_TOKEN" \
+  http://localhost:8000/internal/vector-store/status
+```
+
 ### Qdrant Vector Database Modes
 
 The server supports three Qdrant deployment modes:
@@ -862,6 +1246,8 @@ ENABLE_SEMANTIC_SEARCH=true           # Enable background indexing
 
 # Tuning parameters (advanced - only modify if needed)
 VECTOR_SYNC_SCAN_INTERVAL=300         # Scan interval in seconds (default: 5 minutes)
+VECTOR_SCAN_PLACEHOLDER_GROUP_SIZE=100      # Placeholders written per store call by the scanner (default: 100)
+VECTOR_SCAN_PLACEHOLDER_MAX_WAIT_SECONDS=5 # Longest a scanned document waits for its group's write (default: 5)
 VECTOR_SYNC_PROCESSOR_WORKERS=3       # Concurrent indexing workers (default: 3)
 VECTOR_SYNC_MAX_INDEX_FAILURES=5      # Failed index attempts before a document is parked
 # Optional per-tier concurrency overrides (unset = inherit PROCESSOR_WORKERS).
@@ -947,10 +1333,16 @@ PYMUPDF_IMAGE_DIR=                    # Where extracted images are written; empt
 is no enable flag for it. Image extraction only happens on the markdown path, so
 a document past `DOCUMENT_MARKDOWN_MAX_PAGES` writes no images regardless.
 
-`DOCUMENT_PARSE_PROCESS_SLOTS` bounds how many isolated parse subprocesses run at
-once. Without it anyio defaults to an `os.cpu_count()`-wide pool, which is
-constrained by neither the worker's `--concurrency` nor the pod memory limit: on
-an 8-core node that permits `8 × DOCUMENT_PARSE_MEM_LIMIT_MB` (~12 GiB of address
+Every isolated parse, for ingest and for interactive reads alike, runs in a new
+process that exits when that parse ends. A worker never parses a second document,
+so a memory failure on one document cannot leave the next one short of address
+space. Starting the process costs about a third of a second, small next to a
+markdown parse.
+
+`DOCUMENT_PARSE_PROCESS_SLOTS` bounds how many of those parse processes run at
+once. Without a bound, concurrent parses would be constrained by neither the
+worker's `--concurrency` nor the pod memory limit: on an 8-core node anyio's
+default would permit `8 × DOCUMENT_PARSE_MEM_LIMIT_MB` (~12 GiB of address
 space) inside a 3 GiB pod. `RLIMIT_AS` caps virtual address space rather than
 resident memory, so that is a ceiling rather than a reservation — but it is still
 well beyond what the pod can survive. Keep
@@ -965,6 +1357,22 @@ The server logs a startup warning below 1024. The
 default, 1536, leaves room for the parse itself. Size the container memory
 limit to hold `DOCUMENT_PARSE_PROCESS_SLOTS ×` the parse's resident memory on top
 of the server, not the full cap, since the cap is virtual address space.
+
+**A MuPDF allocation failure is reported as `oom`.** When MuPDF cannot allocate
+memory under the cap (`malloc`, `calloc` or `realloc ... failed`), the parse fails
+with reason `oom`, like a Python `MemoryError`, rather than `error`. Other MuPDF
+errors, such as a JPEG 2000 (JPX) image that cannot be decoded, stay `error`.
+At the terminal tier both are dead-lettered.
+
+**After upgrading to this release, `error` and `oom` dead letters are tried once
+more.** Dead-letter markers now record the parse revision that wrote them. An
+`error` or `oom` marker from an older release no longer holds, so the scanner
+queues each such document once more, without a re-upload. A new failure writes a
+current marker that holds; a success clears it. Only documents the scanner still
+visits are retried: a document whose index tag was removed stays parked until it
+is tagged again. Dead letters with other reasons (`timeout`, `oversize`,
+`worker_died`, ...) stay parked. The dead-lettered-documents gauge keeps counting
+an old marker until its retry rewrites or clears it.
 
 **The name says PDF; the cap does not.** `DOCUMENT_MAX_PDF_SIZE_MB` guards every
 indexed document — `.docx`, `.doc`, `.xlsx`, `.xls` and `.msg` included — since
@@ -1744,6 +2152,8 @@ equivalent.** Operators who need a runtime toggle should open an issue.
 | `QDRANT_INIT_BACKOFF_BASE` | ⚠️ Optional | `1.0` | Base delay (seconds) for the first Qdrant-init retry; subsequent retries grow exponentially (`base * 2**n`) with full jitter. |
 | `QDRANT_INIT_BACKOFF_MAX` | ⚠️ Optional | `10.0` | Per-retry cap (seconds) for the Qdrant-init backoff. Size your k8s `startupProbe` accordingly (worst case ≈ `max_attempts × backoff_max` of waiting on a persistently-down Qdrant before startup finally fails). |
 | `VECTOR_SYNC_SCAN_INTERVAL` | ⚠️ Optional | `300` | Document scan interval (seconds) |
+| `VECTOR_SCAN_PLACEHOLDER_GROUP_SIZE` | ⚠️ Optional | `100` | The scanner writes placeholders in groups, one store call (one commit on Lance) per group; a group is written once it holds this many documents. Positive integer. Applies to every `VECTOR_BACKEND`. |
+| `VECTOR_SCAN_PLACEHOLDER_MAX_WAIT_SECONDS` | ⚠️ Optional | `5` | A placeholder group is also written once its oldest document has waited this many seconds, also while the scan waits for Nextcloud, and always at the end of a document type's scan or before a delete task. Its tasks are queued after the write. Positive number; fractions allowed. |
 | `VECTOR_SYNC_EMPTY_DISCOVERY_DELETE_THRESHOLD` | ⚠️ Optional | `3` | Fail-safe against a flaky/empty tag-discovery read. A scan deletes indexed points whose files a tag-discovery no longer returns; if a Nextcloud intermittently answers the systemtag `REPORT` with an empty result, that would wrongly purge (then re-index) the whole corpus each cycle. This is the number of **consecutive** scan cycles an index mode's discovery must return zero, or fewer than half of the points Qdrant holds for it (a partial read, e.g. one tagged folder's walk failing), before deletions for that mode are believed — a transient empty deletes nothing; a sustained empty or partial read (a genuine bulk untag) still deletes once the streak is reached. Worst-case deletion latency for a real mass-untag ≈ `(threshold-1) × VECTOR_SYNC_SCAN_INTERVAL + 1.5 × VECTOR_SYNC_SCAN_INTERVAL`. Set `≤1` to restore immediate deletion. |
 | `VECTOR_SYNC_PROCESSOR_WORKERS` | ⚠️ Optional | `3` | Concurrent indexing workers |
 | `VECTOR_SYNC_MAX_INDEX_FAILURES` | ⚠️ Optional | `5` | Consecutive failed **index** attempts before a document is dead-lettered instead of re-queued by the next scan (GH #1345). A hard *parse* failure at the deepest tier is terminal on its first attempt; an embedding / Qdrant / transport failure is treated as transient at first, so parking it takes this many rounds — otherwise a backend outage would drop every in-flight document. The count is per content-version (`etag` + escalation-tier signature) and is cleared by a successful index, so it bounds only *persistent* failure. Each attempt already costs the in-process retries, so the default spans roughly 5 scan cycles. Must be `>= 1`; `1` parks on the first exhausted-retry round. |

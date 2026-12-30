@@ -21,18 +21,23 @@ from typing import Annotated
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
-from mcp.types import CallToolResult, ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.mail import (
     DEFAULT_TAG_COLOR,
+    AttachmentsDroppedError,
     InvalidSearchFilter,
     MailboxNotCachedError,
+    is_mailbox_locked_error,
 )
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
+from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.models.mail import (
     GetAttachmentResponse,
     GetMessageResponse,
@@ -54,6 +59,10 @@ from nextcloud_mcp_server.models.mail import (
     ViewMailAttachmentResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
+from nextcloud_mcp_server.server.tag_exclusion import (
+    get_file_access_policy,
+    resolve_tool_file_info,
+)
 from nextcloud_mcp_server.utils.image_view import (
     DEFAULT_MAX_SIZE,
     MAX_SIZE,
@@ -72,6 +81,23 @@ logger = logging.getLogger(__name__)
 # address, or a list encoded twice fails that validation with an error naming
 # the parameter, before any request reaches the Mail app.
 Recipients = list[MailRecipient]
+
+# Upper bound on files attached to one message. Mail loads every attached file
+# into memory while building the MIME message, and a model looping over a
+# folder should be stopped before it mails the whole folder.
+MAX_ATTACHMENTS = 20
+
+AttachmentPaths = Annotated[
+    list[str],
+    Field(
+        max_length=MAX_ATTACHMENTS,
+        description="Paths of files in the user's Nextcloud to attach, e.g. "
+        '["/Documents/invoice.pdf"]. Every path is checked before anything is '
+        "sent: a missing file, a folder or a file hidden from this server "
+        "fails the call, and so does a file the Mail app refuses to attach "
+        "(e.g. in a share with download disabled).",
+    ),
+]
 
 # How long nc_mail_list_messages waits for Mail to fetch a mailbox's changes
 # from IMAP before it answers from the cache. Long enough for an ordinary
@@ -92,10 +118,13 @@ def _mail_errors(action: str) -> Generator[None]:
     try:
         yield
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error {action}: {str(e)}") from e
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error {action}: {str(e)}"
+        ) from e
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1, message=f"Failed {action}: HTTP {e.response.status_code}"
+            code=error_code_for_status(e.response.status_code),
+            message=f"Failed {action}: HTTP {e.response.status_code}",
         ) from e
 
 
@@ -237,10 +266,12 @@ async def nc_mail_list_accounts(ctx: Context) -> ListAccountsResponse:
         accounts = [MailAccount(**a) for a in accounts_data]
         return ListAccountsResponse(results=accounts, total_count=len(accounts))
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error listing accounts: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error listing accounts: {str(e)}"
+        )
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to list accounts: {e.response.status_code}",
         )
 
@@ -265,10 +296,12 @@ async def nc_mail_list_mailboxes(
         mailboxes = [MailMailbox(**m) for m in mailboxes_data]
         return ListMailboxesResponse(results=mailboxes, total_count=len(mailboxes))
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error listing mailboxes: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error listing mailboxes: {str(e)}"
+        )
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to list mailboxes: {e.response.status_code}",
         )
 
@@ -310,6 +343,9 @@ async def nc_mail_list_messages(
     so instead of returning an empty list. Call again with
     ``force_sync=true`` to wait longer. Mail keeps what it loaded, so a
     retry continues where the last one stopped.
+
+    Mail does not list a mailbox while another sync holds it. The tool waits
+    for that sync as long as for its own, then fails with an error saying so.
 
     Args:
         mailbox_id: Numeric mailbox id (``database_id`` from nc_mail_list_mailboxes)
@@ -355,13 +391,16 @@ async def nc_mail_list_messages(
     effective_limit = min(max(1, limit), 100)
     budget = FORCE_SYNC_TIMEOUT_SECONDS if force_sync else SYNC_TIMEOUT_SECONDS
 
-    async def read_page(*, sync_if_uncached: bool) -> list[dict]:
+    async def read_page(
+        *, sync_if_uncached: bool, lock_wait: float = budget
+    ) -> list[dict]:
         return await client.mail.list_messages(
             mailbox_id,
             cursor=cursor,
             search_filter=search_filter,
             limit=effective_limit,
             sync_if_uncached=sync_if_uncached,
+            lock_wait=lock_wait,
         )
 
     sync_status: ListSyncStatus = "skipped"
@@ -390,15 +429,25 @@ async def nc_mail_list_messages(
         # The mailbox was cached a moment ago and is gone from the cache now
         # (reset by Mail). Rare; report it like a failed first load.
         raise MCPError(
-            code=-1, message=_not_cached_message(mailbox_id, budget, force_sync)
+            code=INTERNAL_ERROR,
+            message=_not_cached_message(mailbox_id, budget, force_sync),
         ) from e
     except InvalidSearchFilter as e:
-        raise MCPError(code=-1, message=f"Invalid search_filter: {e}") from e
-    except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error listing messages: {str(e)}")
-    except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS, message=f"Invalid search_filter: {e}"
+        ) from e
+    except RequestError as e:
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error listing messages: {str(e)}"
+        )
+    except HTTPStatusError as e:
+        if is_mailbox_locked_error(e):
+            raise MCPError(
+                code=INTERNAL_ERROR,
+                message=_locked_message(mailbox_id, budget, force_sync),
+            ) from e
+        raise MCPError(
+            code=INTERNAL_ERROR,
             message=f"Failed to list messages: {e.response.status_code}",
         )
 
@@ -419,7 +468,7 @@ async def _read_first_page_synced(
     except MailboxNotCachedError:
         if not await client.mail.sync_mailbox(mailbox_id, deadline=budget):
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=_not_cached_message(mailbox_id, budget, force_sync),
             ) from None
         return await read_page(sync_if_uncached=False), "initial_sync", None
@@ -429,7 +478,15 @@ async def _read_first_page_synced(
     ]
     result = await _sync_changes(client, mailbox_id, known_ids, budget)
     if result == "synced":
-        return await read_page(sync_if_uncached=False), "synced", None
+        try:
+            # No waiting for a lock here: there is already a page to return.
+            messages = await read_page(sync_if_uncached=False, lock_wait=0)
+            return messages, "synced", None
+        except HTTPStatusError as e:
+            if not is_mailbox_locked_error(e):
+                raise
+            logger.debug("Mailbox %s was locked again after its sync", mailbox_id)
+            result = "busy"
     sync_status, notice = _stale_notice(result, budget, force_sync)
     return messages_data, sync_status, notice
 
@@ -466,6 +523,21 @@ def _not_cached_message(mailbox_id: int, budget: float, force_sync: bool) -> str
         f"Mailbox {mailbox_id} has no cached messages yet, and loading it from "
         f"IMAP did not finish within {budget:.0f} seconds, so there is nothing "
         f"to list. This is not an empty mailbox. {retry}"
+    )
+
+
+def _locked_message(mailbox_id: int, budget: float, force_sync: bool) -> str:
+    """The error for a mailbox another sync held for the whole time budget."""
+    retry = (
+        "Call again later."
+        if force_sync
+        else "Call again in a moment, or with force_sync=true to wait up to "
+        f"{FORCE_SYNC_TIMEOUT_SECONDS:.0f} seconds."
+    )
+    return (
+        f"Another sync of mailbox {mailbox_id} was still running after "
+        f"{budget:.0f} seconds, and Mail does not list a mailbox during a "
+        f"sync. {retry}"
     )
 
 
@@ -527,19 +599,23 @@ async def nc_mail_get_message(message_id: int, ctx: Context) -> GetMessageRespon
         # MailMessage(**{}) raise an uncaught ValidationError; treat it as
         # not-found instead.
         if not message_data:
-            raise MCPError(code=-1, message=f"Message {message_id} not found")
+            raise MCPError(
+                code=INVALID_PARAMS, message=f"Message {message_id} not found"
+            )
         message = MailMessage(**message_data)
         return GetMessageResponse(message=message)
     except RequestError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Network error getting message {message_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message=f"Message {message_id} not found")
+            raise MCPError(
+                code=INVALID_PARAMS, message=f"Message {message_id} not found"
+            )
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to get message {message_id}: {e.response.status_code}",
         )
 
@@ -557,6 +633,7 @@ async def nc_mail_send_message(
     bcc: Recipients | None = None,
     references: str | None = None,
     include_signature: bool = True,
+    attachments: AttachmentPaths | None = None,
 ) -> SendMessageResponse:
     """Send an email through a configured Nextcloud Mail account (requires mail.send scope).
 
@@ -582,6 +659,13 @@ async def nc_mail_send_message(
         include_signature: Append the account's signature, converted to the
             body format, as the Mail app does (default true). No-op when the
             account has none.
+        attachments: Optional paths of files in the user's Nextcloud to
+            attach, e.g. ``["/Documents/invoice.pdf"]`` (at most 20). Needs
+            the files.read scope. Each path is checked first: if one is
+            missing, a folder, or hidden from this server, nothing is sent.
+            If Mail then keeps fewer files than asked (e.g. one in a share
+            with download disabled), the staged message is deleted and
+            nothing is sent either.
 
     Returns:
         SendMessageResponse with success status and optional message
@@ -591,11 +675,12 @@ async def nc_mail_send_message(
     bcc_list = _recipient_dicts(bcc)
     if not (to_list or cc_list or bcc_list):
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message="No recipients: to, cc and bcc are all empty. Nothing was sent.",
         )
 
     client = await get_client(ctx)
+    files = await _resolve_attachments(ctx, client, attachments)
     try:
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
@@ -609,16 +694,100 @@ async def nc_mail_send_message(
             cc=cc_list or None,
             bcc=bcc_list or None,
             references=references or None,
+            attachment_paths=[f["path"] for f in files] or None,
         )
-        return SendMessageResponse(success=True, message="Message sent successfully")
+        return SendMessageResponse(
+            success=True,
+            message=f"Message sent successfully{_attachment_note(files)}",
+        )
+    except AttachmentsDroppedError as e:
+        raise MCPError(code=INTERNAL_ERROR, message=_dropped_message(e)) from e
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error sending message: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error sending message: {str(e)}"
+        )
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to send message: {e.response.status_code} "
             f"{e.response.text[:500]}",
         )
+
+
+async def _resolve_attachments(
+    ctx: Context, client: NextcloudClient, paths: list[str] | None
+) -> list[dict]:
+    """Check every attachment path before the message is staged.
+
+    Mail drops a ``cloud`` attachment whose path does not resolve without any
+    error (``AttachmentService::handleCloudAttachment`` returns null), so
+    without this check a typo would send the mail with the file silently
+    missing. Attaching a file also reads it, so the call needs ``files.read``
+    and goes through the same ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` policy as the
+    file tools: mailing a file must not be a way around them.
+
+    Returns:
+        The DAV properties of each file, in the order given, with duplicates
+        removed.
+
+    Raises:
+        MCPError: If ``files.read`` is missing, or a path is empty, excluded,
+            missing or a folder. Nothing has been sent at that point.
+    """
+    if not paths:
+        return []
+    allowed, missing = await check_scopes(ctx, "files.read")
+    if not allowed:
+        raise MCPError(
+            code=INTERNAL_ERROR,
+            message="Attaching files needs the files.read scope "
+            f"(missing: {', '.join(sorted(missing))}). Nothing was sent.",
+        )
+    # One policy for the whole call: building it costs requests per tag.
+    policy = await get_file_access_policy(client.webdav)
+    infos: list[dict] = []
+    seen: set[str] = set()
+    for raw in paths:
+        path = "/" + raw.strip().strip("/")
+        if path == "/":
+            raise MCPError(
+                code=INVALID_PARAMS, message="Empty attachment path. Nothing was sent."
+            )
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            info = await resolve_tool_file_info(
+                client.webdav,
+                path,
+                f"{path!r} is a folder; only files can be attached",
+                policy=policy,
+            )
+        except ToolError as e:
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message=f"Cannot attach {path!r}: {e}. Nothing was sent.",
+            ) from e
+        infos.append({**info, "path": path})
+    return infos
+
+
+def _dropped_message(error: AttachmentsDroppedError) -> str:
+    """What to tell the caller when Mail dropped attachments after the check."""
+    return (
+        f"Mail kept {len(error.kept)} of {len(error.requested)} attachment(s) and "
+        f"dropped {', '.join(repr(p) for p in error.dropped) or 'some'}: the file "
+        "may be in a share with download disabled, have been deleted, or Mail "
+        "could not store its copy. Nothing was sent."
+    )
+
+
+def _attachment_note(infos: list[dict]) -> str:
+    """`` with N attachment(s): a.pdf, b.png`` for the response, or ``""``."""
+    if not infos:
+        return ""
+    names = ", ".join(i.get("name") or i["path"] for i in infos)
+    return f" with {len(infos)} attachment(s): {names}"
 
 
 def _recipient_dicts(recipients: list[MailRecipient] | None) -> list[dict[str, str]]:
@@ -645,6 +814,7 @@ async def nc_mail_save_draft(
     cc: Recipients | None = None,
     bcc: Recipients | None = None,
     include_signature: bool = True,
+    attachments: AttachmentPaths | None = None,
 ) -> SaveDraftResponse:
     """Save an email as a draft WITHOUT sending it (requires mail.draft scope).
 
@@ -688,6 +858,9 @@ async def nc_mail_save_draft(
         include_signature: Append the account's signature, converted to the
             body format, as the Mail app does (default true). No-op when the
             account has none.
+        attachments: Optional paths of files in the user's Nextcloud to
+            attach, as for nc_mail_send_message (at most 20, needs
+            files.read, every path checked first).
 
     Returns:
         SaveDraftResponse confirming the draft was saved. Find the draft in
@@ -698,6 +871,7 @@ async def nc_mail_save_draft(
     bcc_list = _recipient_dicts(bcc)
 
     client = await get_client(ctx)
+    files = await _resolve_attachments(ctx, client, attachments)
     try:
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
@@ -710,14 +884,18 @@ async def nc_mail_save_draft(
             is_html=is_html,
             cc=cc_list or None,
             bcc=bcc_list or None,
+            attachment_paths=[f["path"] for f in files] or None,
         )
+    except AttachmentsDroppedError as e:
+        raise MCPError(code=INTERNAL_ERROR, message=_dropped_message(e)) from e
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error saving draft: {e}. Nothing was sent."
+            code=INTERNAL_ERROR,
+            message=f"Network error saving draft: {e}. Nothing was sent.",
         ) from e
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to save draft: {e.response.status_code} "
             f"{e.response.text[:500]}. Nothing was sent.",
         ) from e
@@ -731,8 +909,8 @@ async def nc_mail_save_draft(
         account_id=account_id,
         subject=subject,
         move_result=move_result if isinstance(move_result, str) else None,
-        message=f"Draft saved to the Drafts mailbox of account {account_id}. "
-        "Nothing was sent.",
+        message=f"Draft saved to the Drafts mailbox of account {account_id}"
+        f"{_attachment_note(files)}. Nothing was sent.",
     )
 
 
@@ -766,12 +944,14 @@ async def nc_mail_get_attachment(
             content=_cap_attachment_content(data.get("content")),
         )
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error getting attachment: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error getting attachment: {str(e)}"
+        )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message="Attachment not found")
+            raise MCPError(code=INVALID_PARAMS, message="Attachment not found")
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to get attachment: {e.response.status_code}",
         )
 
@@ -838,20 +1018,20 @@ async def nc_mail_view_attachment(
         )
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error getting attachment: {str(e)}"
+            code=INTERNAL_ERROR, message=f"Network error getting attachment: {str(e)}"
         ) from e
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message="Attachment not found") from e
+            raise MCPError(code=INVALID_PARAMS, message="Attachment not found") from e
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to get attachment: {e.response.status_code}",
         ) from e
 
     refused = _not_an_image(mime, name)
     if refused is not None:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=f"Attachment {name!r} is not an image ({refused}). "
             "Use nc_mail_get_attachment to fetch it.",
         )
@@ -859,7 +1039,9 @@ async def nc_mail_view_attachment(
     try:
         prepared: PreparedImage = await prepare_image_in_thread(raw, max_size)
     except ImageError as e:
-        raise MCPError(code=-1, message=f"Cannot show attachment {name!r}: {e}.") from e
+        raise MCPError(
+            code=INVALID_PARAMS, message=f"Cannot show attachment {name!r}: {e}."
+        ) from e
 
     return image_tool_result(
         prepared,
@@ -942,7 +1124,7 @@ async def nc_mail_set_flags(
     }
     if not flags:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message="No flags given; pass at least one of seen, flagged, "
             "answered, junk",
         )
@@ -1050,11 +1232,12 @@ async def nc_mail_move_message(
             nc_mail_list_mailboxes)
 
     Returns:
-        MailActionResponse. ``message_id`` echoes what you passed in and is
-        **stale on return**: the move invalidates it, and the message is
-        re-cached in the destination under a new id. Re-list the destination
-        mailbox to address it again — do not retry this call with the same
-        id, which fails rather than repeating the move.
+        MailActionResponse. ``message_id`` echoes what you passed in. After
+        the move it may stay valid (Mail 6.x updates the row in place) or
+        become stale (Mail 5.x re-caches the message in the destination
+        under a new id). If the id fails afterwards, re-list the destination
+        mailbox to find the message. Do not rely on a retry failing: on
+        Mail 6.x a retry with the same id is accepted.
     """
     client = await get_client(ctx)
     with _mail_errors(f"moving message {message_id}"):
@@ -1065,28 +1248,122 @@ async def nc_mail_move_message(
     )
 
 
+async def _trash_mailbox_for(
+    client: NextcloudClient, message_id: int
+) -> tuple[int, int]:
+    """Return ``(mailbox_id, trash_mailbox_id)`` for a message, or refuse.
+
+    Raises ``MCPError`` without changing anything when either value cannot be
+    determined. An unknown id (403/404 on the lookup) keeps the usual
+    ``_mail_errors`` mapping.
+    """
+    refuse = f"Refusing to delete message {message_id}; nothing was changed:"
+    try:
+        location = await client.mail.get_message_location(message_id)
+    except HTTPStatusError as e:
+        if e.response.status_code in (403, 404):
+            raise MCPError(
+                code=error_code_for_status(e.response.status_code),
+                message=(
+                    f"Failed deleting message {message_id}: "
+                    f"HTTP {e.response.status_code}"
+                ),
+            ) from e
+        raise MCPError(
+            code=INTERNAL_ERROR,
+            message=(
+                f"{refuse} could not look up its mailbox "
+                f"(HTTP {e.response.status_code})"
+            ),
+        ) from e
+    except RequestError as e:
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"{refuse} could not look up its mailbox ({e})"
+        ) from e
+
+    mailbox_id = location.get("mailbox_id")
+    account_id = location.get("account_id")
+    if mailbox_id is None or account_id is None:
+        raise MCPError(
+            code=INTERNAL_ERROR,
+            message=f"{refuse} the Mail app did not report its mailbox or account",
+        )
+
+    with _mail_errors(f"listing accounts to delete message {message_id}"):
+        accounts = await client.mail.list_accounts()
+    account = next((a for a in accounts if a.get("id") == account_id), None)
+    if account is None:
+        raise MCPError(
+            code=INTERNAL_ERROR,
+            message=f"{refuse} its account {account_id} is not in the account list",
+        )
+    trash_id = account.get("trashMailboxId")
+    if trash_id is None:
+        raise MCPError(
+            code=INTERNAL_ERROR,
+            message=f"{refuse} account {account_id} has no trash mailbox configured",
+        )
+    return mailbox_id, trash_id
+
+
 @require_scopes("mail.write")
 @instrument_tool
-async def nc_mail_delete_message(message_id: int, ctx: Context) -> MailActionResponse:
-    """Delete a message (requires mail.write scope).
+async def nc_mail_delete_message(
+    message_id: int, ctx: Context, permanent: bool = False
+) -> MailActionResponse:
+    """Delete a message: move it to Trash (requires mail.write scope).
 
-    The Mail app moves the message to the account's trash mailbox, or
-    expunges it permanently if it is already in trash. Requires the account
-    to have a trash mailbox — without one the Mail app rejects the call
-    ("No trash mailbox configured").
+    The tool first looks up the message's mailbox and the account's trash
+    mailbox, then:
+
+    - a message outside Trash is **moved** to Trash (never expunged, with or
+      without ``permanent``).
+    - a message already in Trash is refused unless ``permanent=true``, which
+      deletes it for good. Pass ``permanent=true`` only when the user asked
+      for a permanent delete.
+    - when the mailbox or the trash mailbox cannot be determined, the call is
+      refused and nothing is changed.
 
     Args:
         message_id: Numeric message id
+        permanent: Expunge a message that is already in Trash. Has no effect
+            on a message outside Trash, which is always moved to Trash.
 
     Returns:
-        MailActionResponse confirming the deletion. ``message_id`` echoes
-        the input and is **stale on return** — trashing re-caches the
-        message under a new id, so retrying with the same id fails.
+        MailActionResponse. ``message_id`` echoes the input. After trashing,
+        the id may stay valid (Mail 6.x keeps the row) or become stale (Mail
+        5.x re-caches the message under a new id). Do not rely on a retry
+        failing: on Mail 6.x a retry finds the message in Trash and is
+        refused.
     """
     client = await get_client(ctx)
-    with _mail_errors(f"deleting message {message_id}"):
+    mailbox_id, trash_id = await _trash_mailbox_for(client, message_id)
+
+    if mailbox_id != trash_id:
+        # Trash by move, never DELETE: the move route does not expunge, even
+        # if the message reached Trash between the lookup and this call.
+        with _mail_errors(f"moving message {message_id} to trash"):
+            await client.mail.move_message(message_id, trash_id)
+        return MailActionResponse(
+            message_id=message_id, message="Message moved to Trash"
+        )
+
+    if not permanent:
+        raise MCPError(
+            code=INVALID_PARAMS,
+            message=(
+                f"Message {message_id} is already in Trash; nothing was changed. "
+                "Pass permanent=true to delete it for good, only if the user "
+                "asked for a permanent delete."
+            ),
+        )
+
+    with _mail_errors(f"permanently deleting message {message_id}"):
         await client.mail.delete_message(message_id)
-    return MailActionResponse(message_id=message_id, message="Message deleted")
+    return MailActionResponse(
+        message_id=message_id,
+        message="Message permanently deleted from Trash (this cannot be undone)",
+    )
 
 
 def configure_mail_tools(mcp: MCPServer):
@@ -1184,11 +1461,11 @@ def configure_mail_tools(mcp: MCPServer):
     mcp.tool(
         title="Move Mail Message",
         annotations=ToolAnnotations(
-            # NOT idempotent. The move drops the cached row and the message is
-            # re-cached in the destination under a *new* database id, so a retry
-            # with the same message_id is rejected (the Mail app answers 403)
-            # rather than being a harmless no-op. Verified against a live Mail
-            # app -- see test_move_message_between_mailboxes.
+            # NOT idempotent by contract. Mail 5.x re-caches the moved message
+            # under a new database id, so a retry with the same id is rejected
+            # (403); Mail 6.x updates the row in place, so the id stays valid
+            # and a retry is accepted. Callers must not rely on either -- see
+            # test_move_message_between_mailboxes, which holds on both.
             idempotent_hint=False,
             open_world_hint=True,
         ),
@@ -1197,11 +1474,14 @@ def configure_mail_tools(mcp: MCPServer):
     mcp.tool(
         title="Delete Mail Message",
         annotations=ToolAnnotations(
-            destructive_hint=True,  # Removes the message from its mailbox
-            # NOT idempotent, unlike most deletes. Trashing is a move, so it
-            # invalidates the id: a retry is rejected (403) instead of being a
-            # no-op, and if the message was already in trash the first call
-            # expunges it permanently. Verified against a live Mail app.
+            # Destructive: permanent=True on a message in Trash expunges it.
+            destructive_hint=True,
+            # NOT idempotent. A message outside Trash is moved there (never
+            # DELETEd). Mail 5.x then re-caches it under a new id, so a retry
+            # fails at the location lookup; Mail 6.x keeps the id, so a retry
+            # finds the message in Trash and is refused unless permanent=True,
+            # which expunges it. The end state of a call depends on where the
+            # message is, not only on its inputs.
             idempotent_hint=False,
             open_world_hint=True,
         ),

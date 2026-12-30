@@ -15,8 +15,14 @@ from hypothesis import strategies as st
 from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.vector import dead_letter, placeholder, scanner, sharing_state
-from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
+from nextcloud_mcp_server.vector.scan_snapshot import (
+    SNAPSHOT_PAYLOAD_FIELDS,
+    IndexSnapshot,
+)
 from nextcloud_mcp_server.vector.scanner import _iter_all_points
+from nextcloud_mcp_server.vector.store import Eq
+from nextcloud_mcp_server.vector.store import factory as store_factory
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -40,6 +46,8 @@ payloads = st.fixed_dictionaries(
         "user_id": st.sampled_from(USERS),
         "dead_letter": st.booleans(),
         "tiers_sig": st.sampled_from(["t1", "t2"]),
+        "reason": st.sampled_from(["error", "oom", "timeout"]),
+        "parse_rev": st.sampled_from([0, 1]),
         "excerpt": st.text(max_size=5),
     },
 )
@@ -69,26 +77,18 @@ async def _check(points, monkeypatch):
             ],
         )
 
-    async def get_client():
-        return client
-
     fake_settings = SimpleNamespace(get_collection_name=lambda: COLLECTION)
-    for module in (dead_letter, placeholder, sharing_state):
-        monkeypatch.setattr(module, "get_qdrant_client", get_client)
+    for module in (dead_letter, sharing_state):
         monkeypatch.setattr(module, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(
+        store_factory, "_override", QdrantVectorStore(client, COLLECTION)
+    )
 
     snapshot = await IndexSnapshot.collect(
         _iter_all_points(
-            client,
-            collection_name=COLLECTION,
-            scroll_filter=models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="doc_type", match=models.MatchValue(value="file")
-                    )
-                ]
-            ),
-            payload_fields=models.PayloadSelectorExclude(exclude=["excerpt"]),
+            QdrantVectorStore(client, COLLECTION),
+            scroll_filter=Eq("doc_type", "file"),
+            payload_fields=list(SNAPSHOT_PAYLOAD_FIELDS),
         ),
         "file",
         set(DOC_IDS),
@@ -139,8 +139,40 @@ async def test_snapshot_only_in_local_mode_and_fails_open(monkeypatch):
     async def broken():
         raise RuntimeError("qdrant down")
 
-    monkeypatch.setattr(scanner, "get_qdrant_client", broken)
+    monkeypatch.setattr(scanner, "get_vector_store", broken)
     local = SimpleNamespace(
         qdrant_location=":memory:", get_collection_name=lambda: COLLECTION
     )
     assert await scanner._local_mode_file_snapshot(local, {"1"}) is None
+
+
+@pytest.mark.parametrize(
+    ("marker", "expected"),
+    [
+        # Deck #2723: an `error` marker from before parse_rev is re-driven once...
+        ({"reason": "error"}, False),
+        # ...but other reasons stay parked.
+        ({"reason": "timeout"}, True),
+        ({"reason": "error", dead_letter.PARSE_REV_KEY: dead_letter.PARSE_REV}, True),
+    ],
+)
+async def test_snapshot_applies_the_parse_rev_re_drive(marker, expected):
+    payload = {
+        "doc_id": "1",
+        "doc_type": "file",
+        "is_placeholder": True,
+        dead_letter.DEAD_LETTER_KEY: True,
+        "etag": "e1",
+        "tiers_sig": "t1",
+        **marker,
+    }
+
+    async def points():
+        yield SimpleNamespace(id=1, payload=payload)
+
+    snapshot = await IndexSnapshot.collect(points(), "file", {"1"})
+
+    assert (
+        await dead_letter.is_dead_lettered("1", "file", "e1", "t1", snapshot=snapshot)
+        is expected
+    )

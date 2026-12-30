@@ -895,7 +895,7 @@ def _alive(pid: int) -> bool:
 
 
 async def test_pooled_worker_outlives_the_call():
-    """The root cause, pinned: without one_shot the worker is still running."""
+    """The root cause, pinned: anyio's pool keeps the worker running."""
     pid = await anyio.to_process.run_sync(os.getpid)
 
     assert pid != os.getpid()
@@ -994,18 +994,21 @@ async def test_recycled_worker_failure_is_still_classified(monkeypatch):
 async def test_processor_does_not_control_worker_lifetime(monkeypatch, options):
     from nextcloud_mcp_server.document_processors import pymupdf as pymupdf_proc
 
-    seen = {}
+    calls = []
 
-    async def fake_parse(content, **kwargs):
-        seen.update(kwargs)
+    async def fake_one_shot(func, args, timeout_seconds, limiter):
+        calls.append(func)
         return [{"text": "x", "metadata": {"page": 1}}]
 
-    monkeypatch.setattr(pymupdf_proc, "run_isolated_pdf_parse", fake_parse)
+    # The module the processor calls into (a test above reloads _isolation).
+    isolation_globals = pymupdf_proc.run_isolated_pdf_parse.__globals__
+    monkeypatch.setitem(isolation_globals, "_run_one_shot", fake_one_shot)
 
     proc = pymupdf_proc.PyMuPDFProcessor(extract_images=False)
-    await proc.process(_tiny_pdf(), "application/pdf", options=options)
+    result = await proc.process(_tiny_pdf(), "application/pdf", options=options)
 
-    assert "one_shot" not in seen
+    assert result.success is True
+    assert calls == [isolation_globals["_parse_pdf_worker"]]
 
 
 # --- page slicing (Deck #1337) -------------------------------------------------

@@ -1,0 +1,851 @@
+# ADR-047: A vector store protocol, with Qdrant and Lance behind it
+
+## Status
+
+Proposed — 2026-12-28. Part 1a (this protocol and the Qdrant store) is
+implemented by Deck card #2692. Reference key, as in ADR-043: `#N` is a Deck
+card, `PR #N` a GitHub pull request in this repo.
+
+The work is split in dependency order:
+
+- **Part 1a**: the protocol, the Qdrant store, the conformance suite,
+  `VECTOR_BACKEND` and the import-boundary test. No caller moves yet.
+- **Part 1b**: the search path uses the protocol; `SearchAlgorithm` drops the
+  Qdrant types; search surfaces map `UnsupportedByStore` to a client error.
+- **Part 1c**: the write paths use the protocol and single-change payload
+  writes are batched.
+- **Part 1d** (#2726): the client factory moves from `vector/qdrant_client.py`
+  into `vector/store/qdrant/client.py`, the counts, gauges and billing meter
+  use the protocol, and the boundary test's not-yet-migrated list is empty
+  (§5).
+- **Part 2**: a Lance store (tables on S3-compatible storage or a local
+  folder), its settings, commit method and maintenance. This ADR is updated
+  with the results of the gate spike (#2690).
+- **Part 3** (#2699): the server reports which store it uses, in the status
+  endpoint `GET /internal/vector-store/status` (behind
+  `VECTOR_STORE_STATUS_TOKEN`) and in its usage events, as
+  `metadata.vector_backend` on `chunks_stored` and `chunks_ingested`. Moving an
+  index between the stores is not part of this server (§10).
+
+## Context
+
+The search index lives in Qdrant only, and about two dozen modules call the
+Qdrant client directly with Qdrant types (`Filter`, `ScoredPoint`,
+`Prefetch`, `set_payload`, ...). Self-hosters asked to keep the index in
+object storage they already run, without a Qdrant service. That needs the
+index behind one interface in the server's own terms, so that a second store
+can serve it and nothing depends on one hosting platform or storage provider.
+
+## Decision
+
+### 1. The protocol
+
+`nextcloud_mcp_server/vector/store/` defines, without importing any store
+library (`tests/unit/test_core_import_boundary.py` checks it):
+
+- **Records**: `ChunkRecord` (id, payload, optional dense, sparse and image
+  vectors), `SparseVector`, `ChunkPage` (one page and its cursor).
+- **A filter tree**: `Eq`, `AnyOf`, `Range` (numeric or datetime), `TextMatch`
+  (every word, whole words, any order), `Phrase` (consecutive whole words),
+  `IsEmpty` (missing, null or empty list), `And`, `Or`, `Not`.
+- **Search**: `SearchRequest` (filter, limit, optional `score_threshold`,
+  optional `group_by_document` with a `group_size`), `SearchHit`,
+  `SearchResult` (hits, and per-document groups when grouped).
+- **Writes**: `PayloadUpdate` (changes, selected by ids or by a filter).
+- **`VectorStore`**: `ensure_ready`, `upsert_chunks`, `get_chunks`,
+  `list_chunks` (stable order by id, cursor paging),
+  `count(filter=None, *, exact=True)`,
+  `delete_documents`, `delete_where`, `delete_chunks` (by id),
+  `update_payloads` (a batch),
+  `search_dense`, `search_keyword`, `search_hybrid` (fusion and `k`, optional
+  image ranking with its own `image_score_threshold`), `search_exact`,
+  `get_collection_metadata` / `set_collection_metadata`, and `stats`.
+
+`count` takes `exact`: with `exact=False` a store may answer with an
+estimate where that is cheaper. Qdrant forwards it to its own `count`; Lance
+always counts exactly (`count_rows`). The periodic gauges count with
+`exact=False`; the dead-letter gauge and the daily `chunks_stored` billing
+meter count with `exact=True` (`vector/status_counts.py` holds the one set of
+counts).
+
+Every write takes a batch. In Lance each call is one table version, so one
+call per sync batch or per set of share-state changes, not one per document.
+
+### 2. Negation semantics
+
+`Not(x)` is true for a row where the field `x` tests is missing or null. That
+is what Qdrant's `must_not` does today, and text chunks rely on it: they carry
+no `vector_kind`, and every text read excludes images with
+`Not(Eq("vector_kind", "image"))`. In SQL, `field != value` drops null rows,
+so a SQL store (Lance) must generate a null-safe form. Lance writes
+`NOT COALESCE(<inner>, FALSE)`: an inner result that is unknown because a
+field is null counts as "no match", so the negation keeps the row. This is
+right for any inner filter, nested `And`, `Or` and `Not` included; a guard
+such as `field IS NULL OR ...` for every field below the `Not` is not, as it
+keeps a row that matches through another field. The conformance suite asserts
+that text rows without `vector_kind` stay in the result, checks negations of
+several conditions and double negations on rows that lack some fields, and
+compares generated filter trees on Qdrant and Lance.
+
+### 3. Thresholds and grouping
+
+`score_threshold` applies to the score a method returns: the cosine score for
+dense search, the fused score for hybrid search. The image cosine floor
+(`IMAGE_SEARCH_SCORE_THRESHOLD`, ADR-042) is the separate
+`image_score_threshold` on the image ranking. `group_by_document` groups on
+`doc_id` and counts documents, not chunks, against `limit`.
+
+### 4. Capabilities
+
+Each store declares `Capabilities`:
+
+| Capability | Qdrant | Lance (local folder) |
+| --- | --- | --- |
+| `keyword_ranking` | `sparse_bm25` | `full_text` |
+| `fusions` | `{rrf, dbsf}` | `{rrf}` |
+| `image_vectors` | yes | yes (stored, a move keeps them) |
+| `image_search` | yes | no |
+| `grouping` | `native` | `client` |
+| `read_after_write` | `immediate` | `after_refresh` |
+| `upsert_batch_rows` | 100 | `LANCE_WRITE_BATCH_MAX_ROWS` (1000) |
+
+`upsert_batch_rows` is how many chunks one `upsert_chunks` call should hold.
+The processor splits a document's chunks into calls of that size and never
+names a store; a store that does not set it gets 100. Each Lance call is at
+least one commit, which takes seconds on object storage, so Lance asks for
+large calls: a document of N chunks needs ceil(N / 1000) upsert commits.
+
+`image_search` says whether the store searches image vectors, separate from
+storing them. The hybrid image ranking and the image search readiness in the
+status endpoint require it (`factory.image_search_ready()`), so a default
+hybrid search on Lance stays text-only and never raises.
+
+An operation a store does not support raises `UnsupportedByStore`, whose
+message names the operation and the store. Search surfaces turn it into a
+client error, never an empty result (Part 1b).
+
+### 5. Where Qdrant lives
+
+`vector/store/qdrant/` holds the only Qdrant implementation and, since Part
+1d, the only imports of `qdrant_client` in `nextcloud_mcp_server/`, with the
+historical Alembic migration excepted.
+`tests/unit/test_vector_store_import_boundary.py` enforces it; its list of
+modules not yet migrated is empty.
+
+The client factory lives in `vector/store/qdrant/client.py`
+(`get_qdrant_client`): the shared client, the dense width check, collection
+creation, the legacy `doc_id` backfill (one `batch_update_points` call per
+scroll page, one set-payload operation per distinct value, `wait=True`) and
+the image-vector provisioning. `QdrantVectorStore.ensure_ready` creates every
+missing payload index of `_PAYLOAD_INDEX_FIELDS` (and the `excerpt` text index
+when exact-match indexing is on) on a new or an existing collection; the
+startup init calls it on every start, after the backfill, inside the
+transient-error retry, so the API server and the ingest worker both repair a
+dropped index. The "Qdrant vectors" gauges read the raw `vectors_count` or
+`points_count` that the Qdrant store adds to `stats().extra`, so their value
+is unchanged. The Qdrant store maps the
+protocol onto exactly today's calls, so Qdrant behaviour with the default
+configuration does not change.
+
+### 6. Settings
+
+`VECTOR_BACKEND` selects the store: `qdrant` (default) or `lance`. Any other
+value fails at startup with a message naming the setting. Every `QDRANT_*`
+setting keeps working unchanged. The `LANCE_*` settings are listed in
+`docs/configuration.md`; they give a warning when set with `qdrant`.
+
+### 8. Part 2: Lance on a local folder
+
+`vector/store/lance/` implements the protocol on [Lance](https://lancedb.github.io/lance/)
+(`pylance>=15.0.0,<16`, the `lance` extra, imported only by the factory when
+`VECTOR_BACKEND=lance`). This part covers a local folder only:
+`LANCE_TABLE_URI` is a local path or a `file://` URI; `s3://` follows below
+(conditional writes, or the Postgres commit store without them).
+
+**Table and schema.** One table per collection at
+`<LANCE_TABLE_URI>/<collection>.lance`. Columns:
+
+- `id`: the chunk id, encoded so that ints and strings round-trip with their
+  type and sort as on Qdrant (ints numerically, before strings);
+- `dense`: nullable fixed-size vector; `sparse_indices` / `sparse_values`,
+  kept so that a move keeps them; `image`: nullable fixed-size vector, created
+  when the image model is confirmed (ADR-042) or added with `add_columns` to
+  an older table;
+- one typed column per filtered field (`TYPED_FIELDS` in
+  `vector/store/lance/store.py`): `doc_id`, `user_id`, `owner_id`, `doc_type`,
+  `vector_kind`, `image_skipped_reason`, `image_only`, `image_pending`,
+  `is_placeholder`, `dead_letter`, `chunk_index`, `chunk_start_offset`,
+  `chunk_end_offset`, `modified_at`, `etag`, `index_mode`, `acl_principals`,
+  `folder_ancestors`, `excerpt`, `file_path`, plus the payload backfill's
+  `IsEmpty(key)` keys `processor_version`, `pipeline_tier` and
+  `embedding_identity`. Scalar fields hold the JSON text of their value (so a
+  type round-trips), list fields a list of JSON texts, `excerpt` and
+  `file_path` plain text. A filter on any other field raises
+  `UnsupportedByStore` naming it;
+- `keyword` (below) and `payload`: the whole payload as canonical JSON,
+  typed keys included with the JSON value the caller wrote, except `excerpt`,
+  which lives only in its own column. The typed columns stay for filters and
+  indexes, and every write that sets a typed field other than `excerpt` sets
+  the same value in `payload` in the same commit, so the two always agree. A
+  typed key set to `None` is null in its column and absent from `payload`.
+
+**Why this layout.** A hit, `get_chunks` and `list_chunks` read only `id`,
+`payload` and `excerpt` (about two dozen typed columns before), and a reader
+asking for `fields` without `excerpt` skips that column. Keeping the text out
+of `payload` means a change of access rights rewrites `payload` and
+`acl_principals`, never the text.
+
+**Payload format.** The creation commit also writes
+`nextcloud_mcp.payload_format=json-without-excerpt-v1` in the schema metadata.
+`ensure_ready` refuses an existing table whose key is missing or holds
+another value, with a message naming the table, the key and the expected
+value and asking to recreate the table; there is no migration. The metadata
+write of `set_collection_metadata` copies every existing key, so the marker
+survives it.
+
+**Hits by row id.** The dense and keyword rankings return `id`, Lance's
+`_rowid` and a score; hybrid search fuses by `id` and carries the row id
+along. A row id is valid for one table version only, so the ranking and the
+hit fetch run on the same opened dataset: one
+`to_table(columns=["id", "payload", "excerpt"], filter="_rowid IN (...)")`
+per ranking round (a grouped search fetches once per depth round). That scan
+does not keep the order of the row ids, so the store puts the rows back in
+rank order and drops a ranked row that is missing or whose `id` differs.
+
+The collection metadata lives in the table's schema metadata, not in a marker
+row, so no marker can appear in a read, a count, a search or `stats().chunks`.
+
+**Commit method.** The creation commit writes
+`nextcloud_mcp.commit_method=conditional` in the Arrow schema metadata. A
+local folder commits with Lance's conditional put (`PutMode::Create`), so the
+method is always `conditional` here. Before its first write the store reads
+the key; when it is missing or holds another value, every write (upserts,
+payload updates, the three deletes, the metadata write) is refused with a
+message naming both values. Reads and searches still answer. The key and value
+are one constant (`COMMIT_METHOD`) for the object-storage part to reuse.
+
+**Primary key on `id`.** The `id` field carries the field metadata
+`lance-schema:unenforced-primary-key` = `true`. Without it, two writers that
+`merge_insert` the same new id from the same read version both insert it:
+the id is then stored twice and Lance reports no error. With it, Lance
+records the inserted keys and treats the second commit as a retryable
+conflict; its replay on the newer version finds the row and updates it, so
+every id stays unique. Lance reads the key from the dataset's schema, not
+from the source rows, so `upsert_chunks` needs nothing else. `ensure_ready`
+refuses an existing table whose `id` lacks the metadata, with a message that
+names the key and the table; there is no migration, since no Lance table was
+in use before the metadata was added.
+
+**Placeholders in groups.** `placeholder.write_placeholder_points` writes the
+placeholders of many documents with one `upsert_chunks` call (one commit on
+Lance): new placeholder ids are inserted, existing ones replaced, as with one
+call per document. `write_placeholder_point` stays for single documents.
+Entries with the same placeholder id (the id leaves out the user, so one
+document can appear twice) are sent as one row, the last entry winning; every
+caller is covered. The scanner collects each document's placeholder and task
+in one group per user and document type (the file pass and the mail scan
+across mailboxes are one group each). A group is written at the first of: it
+holds `VECTOR_SCAN_PLACEHOLDER_GROUP_SIZE` documents (default 100); its
+oldest document has waited `VECTOR_SCAN_PLACEHOLDER_MAX_WAIT_SECONDS`
+(default 5; a timer, so it also fires while the scan waits for Nextcloud);
+the scan is about to queue another task such as a delete; the document-type
+scan ends normally. Its tasks are queued in their original order only after
+the write returns, and groups are written one at a time, so the queue's order
+is unchanged and a placeholder is stored before its task is queued. A failed
+write queues none of its group's tasks and leaves the document-type scan
+(earlier groups stay queued). A failed send of a group's task also leaves
+the scan with that error, even when the timer was writing the group, and no
+later group is written or queued. A scan that raises or is cancelled drops its
+unwritten group, and the next scan finds those documents again.
+
+**Batched writes.** Each store has one batching writer per process
+(`vector/store/lance/writer.py`). The write calls (`upsert_chunks`,
+`delete_documents`, `delete_where`, `delete_chunks`, `update_payloads`,
+`set_collection_metadata`) check their input before they queue it: reserved
+keys and the `payload` key, unknown filter nodes, untyped fields, and the
+recorded commit method (read once per store). A call that fails its check
+raises at once and never joins a batch, so one caller's bad input fails no
+other caller. A writer with no commit running commits a new operation at
+once, with no batching delay. Operations that arrive while a commit runs wait
+and share the next batch, of at most `LANCE_WRITE_BATCH_MAX_ROWS` rows
+(chunks for an upsert, ids for an id-selected delete or update, 1 for a
+filter-selected operation or a metadata write); a single larger operation is
+a batch of its own and is not split. One batch commits at a time per store.
+The writer is driven by its callers: a caller that finds no commit running
+commits the queue in a worker thread and wakes the others, and no background
+task outlives a call. `ensure_ready` runs outside the batches but alone. The
+writer uses only Lance's own write calls and dataset versions.
+
+**One document per id.** A chunk id belongs to one `doc_id` for good and never
+moves to another document. This holds for chunk, placeholder, dead-letter and
+image ids, which are all derived from the document's id. It is a rule of the
+protocol, and the writer's order rules rely on it.
+
+**Order.** A batch gives the same rows as applying its operations one by one
+in arrival order. An upsert names its ids and their `doc_id`s; a delete or
+payload update by ids names only ids; `delete_documents`, and a `delete_where`
+or filter-selected update whose filter is a top-level `Eq`/`AnyOf` on
+`doc_id` (alone or in an `And`), name only documents. The scope key is
+`doc_id` alone. Operations that share an id or a `doc_id` keep their order. An
+operation that names only ids and one that names only documents keep their
+order too, because the store cannot see whether they overlap, unless an
+upsert of the same batch shows the ids' `doc_id` and that `doc_id` is not one
+the other names. An upsert is never a barrier. A barrier is an operation
+that can span documents: any other `delete_where`, a filter-selected payload
+update without a document scope, and `set_collection_metadata`. Nothing
+crosses a barrier in either direction. Other operations may be merged and
+reordered within a batch. A filter's SQL is built against the table version
+at which its group is applied, not when it is queued, which matters for
+`TextMatch` and `Phrase` (an id list from a read).
+
+**Commits per batch.** The writer orders a batch into groups of one kind
+(upserts, deletes, payload updates, a metadata write): each operation joins
+the first group of its kind after the last group holding an operation it must
+follow. A group of upserts is one `merge_insert`, a group of deletes one
+`delete` of the OR of their predicates, so upserts and deletes on disjoint
+documents never need a commit per operation. Indexing alternates each
+document's placeholder delete with its upsert, so documents indexed at the
+same time share two commits: all the deletes, then all the upserts. Payload
+updates commit once per id-selected group of one field set and once per group
+of filter-selected updates.
+
+**Filter-selected updates in groups.** Adjacent filter-selected updates, in
+the order the writer applies them, form a group. The fields a filter reads
+are the `field`s of all its nodes, through `And`, `Or` and `Not`. An update
+starts a new group when its filter reads a field an earlier update of the
+group changes, or when it changes a field a filter of the group reads; an
+update that changes a field its own filter reads is alone in its group. A
+group is read at one version with one scan, whatever the number of its
+filters: the scan's filter is the `OR` of the group's filters, and each
+filter is also a boolean column of the same scan (a NULL there means no
+match), next to `id`, `payload` and the typed columns the group changes.
+`TextMatch` and `Phrase` still run their own full-text query first. It applies the updates in order per row in memory (a row gets an update
+only when it matches that update's filter), and writes them with one
+matched-only `merge_insert("id")`. The boundaries make one group equal to
+applying its updates one by one. Example, with invented values: update 1
+sets `colour` to `blue` where `colour` is `red`, update 2 sets `colour` to
+`red` where `colour` is `green`. Applied one by one, a `green` row ends
+`red`; a pass that matched both filters at once and was repeated would turn
+it `blue`, so the two updates go in different groups. Since `payload` holds
+the typed keys, a change of any key other than `excerpt`, typed or not, is a
+read-modify-write of `payload` under these rules (`conflict_retries(0)`, a
+new read after a conflict, the race check), id-selected or filter-selected.
+The read takes `id`, `payload` and the typed columns the group's filters read
+or it changes, never `excerpt` or a vector; the write is a matched-only
+`merge_insert("id")` of `id`, `payload` and the changed typed columns. For
+rows the `id` index covers, Lance patches those columns into the existing
+fragments and leaves the `excerpt` and vector files as they are; rows added
+since the index was last updated are rewritten whole (pylance 15.0.0). Only a change
+of `excerpt` alone writes no read-derived value: by ids it is a
+`merge_insert` of `id` and `excerpt`, by filter a single `update(where=...)`,
+both with Lance's own retries. An id-selected update never joins a group
+across a filter group.
+
+**Race check.** A concurrent commit that does not conflict (for example a
+new chunk of a matching document) is rebased by Lance, and the group would
+miss its rows. After a group's commit the dataset handle holds the new
+version; when that is not the read version + 1, another commit landed in
+between. The group then runs again on the latest version: it computes its
+filters again and writes only the rows that do not hold its values yet
+(typed columns and JSON keys equal), with `conflict_retries(0)`. It repeats
+until a commit lands directly on its read version or no row is left. The
+group boundaries make a repeated round give the same rows as one pass.
+Conflict rounds and race rounds of one group count against the one limit
+`LANCE_WRITE_CONFLICT_ROUNDS`; past it the group's callers get an error.
+
+**Tests with several writers.** `tests/unit/vector/store/test_lance_multiprocess.py`
+starts writer processes of a `multiprocessing` spawn context, each with its
+own store on one table, on a local folder and on moto's S3 server run in the
+test process. moto 5.2.x checks `If-None-Match: *` and then writes with no
+lock in between, so two interleaved requests could both create the same
+manifest; the test wraps moto's WSGI app in a lock that handles one request
+at a time and checks that no two requests overlapped. One scenario writes
+each process's own documents and its own JSON key on shared chunks; the
+other inserts the same new ids from every process at once.
+
+**Acknowledgement.** A caller returns only after every commit that holds its
+operation has succeeded. A failed commit raises its error to every caller of
+that commit and of every later group of the batch; those operations are
+dropped and no later commit applies them. Callers committed earlier in the
+batch return normally, and the writer goes on with the next batch. An error
+that is not an `Exception` (a Rust panic reaching Python as pyo3's
+`PanicException`) reaches the callers as a `RuntimeError` caused by it. It never
+retries a batch; a caller's own retry is the only repeat, and deletes stay
+idempotent. Cancelling a waiting caller does not take its operation out of
+the writer: a committing or queued operation is committed all the same, in
+its place: a caller that drives the queue hands it over only to a caller
+still waiting for a queued operation, and otherwise commits until the queue
+is empty.
+
+**Commit conflicts.** The writer's lock serialises the writes of one process
+only; other processes commit to the same table. pylance's
+`conflict_retries(n)` keeps a call's source rows and replays them on the
+latest version after a retryable conflict, so a value computed from an
+earlier read would overwrite another process's newer one. Every Lance call
+that writes values computed from an earlier read therefore runs with
+`conflict_retries(0)`: the `payload` JSON merge of an id-selected update and
+the matched-only `merge_insert` of a filter-selected update that sets a JSON
+key (its rows and their `payload` come from a read). After a conflict the
+store opens the latest version, reads the rows again, computes the values
+and the filter's SQL again (including the id lists of `TextMatch` and
+`Phrase`) and commits anew. One update step makes at most
+`LANCE_WRITE_CONFLICT_ROUNDS` commits (default 5); the last conflict is then
+raised to the step's callers as a failed commit (the acknowledgement rule
+above), and no later commit applies it. Calls that write no read-derived
+values keep Lance's own retries: upserts on the primary key, deletes, an
+id-selected update of typed columns only, and a filter-selected update of
+typed columns only, which stays one `update(where=...)`.
+
+**Latency bound.** With the defaults, an operation waits at most for the
+commit in flight plus its own batch's commits. A document of N chunks needs
+ceil(N / 1000) upsert commits plus its placeholder delete; at 3 s per commit
+on object storage, a document of up to 10,000 chunks needs about 36 s of store
+writes (11 commits plus the one in flight), which leaves the rest of a minute
+for embedding. A larger document, or a store busy with other documents'
+batches, can exceed it. Embedding time is not part of the bound.
+
+**Commits per group.** `upsert_chunks` is one `merge_insert` on `id` (one
+version), each delete one `delete(predicate)` (idempotent; it writes a deletion vector, which
+a later compaction removes). `update_payloads` commits once per distinct set
+of changed fields among its id-selected updates (one matched-only
+`merge_insert` whose source holds `id` and those columns, so no other column
+is nulled and a concurrent rewrite of text or vectors is kept), plus once per
+filter-selected update (`update(values, where=filter)`, values written as SQL
+literals; lists as `make_array` of JSON texts, quotes doubled). Neither
+inserts a row. Order rule: one call gives the same rows as applying its
+updates one by one, so a later update of a row always wins. An id-selected
+update joins the latest earlier group of its field set only when no step
+after that group could touch the same rows (a filter-selected update, or
+another group holding one of its ids); otherwise it starts a new group.
+Steps run in the order they were created. A changed key outside the typed
+columns is merged into the row's `payload` JSON by a read and a matched-only
+write while the writer's batch commits, so no write of the same process is
+lost in between. Only writes go through the writer, one batch at a time per
+store; reads and
+searches open the latest table version on their own and neither wait for a
+write nor block one. Nothing in this part overwrites or
+removes data files.
+
+**Keyword column.** Lance has no sparse index, so the keyword column holds
+each term id of the chunk's BM25 sparse vector as a whitespace token,
+repeated by its count in the chunk, under a full-text index with the
+`whitespace` tokenizer and no stemming, stop words or lower-casing. Stemming
+and stop words stay ours (`BM25_LANGUAGES`). Repeating by count ranks like
+Qdrant; storing each term once ranked a few points lower. The counts are
+recovered from the sparse vector with the encoder's `k`, `b` and `avg_len`
+(read from the BM25 provider; `ensure_ready` fails when they cannot be read,
+never falling back to defaults). When two words hash to one term id FastEmbed
+keeps one weight, so the recovered counts are slightly off: each is rounded
+to the nearest whole number with a minimum of 1, and the write never fails.
+Query tokens are built the same way, so a repeated query word counts more.
+
+**Search method.** Before a dense ranking the store counts the rows the
+user filter allows (no `IS NOT NULL` on the vector column, which would read
+the whole column; a row without a vector never matches, because the flat KNN
+skips null distances and the index holds no such row). At or below `LANCE_EXACT_SCAN_MAX_ROWS` (default 1000,
+provisional until measured on object storage) it scans exactly; above it, it
+uses the vector index with `prefilter=True` and
+`minimum_nprobes=LANCE_NPROBES`, or scans when there is no
+index, because an approximate index can miss rows under a narrow prefilter.
+
+**Index builds.** The indexes of a table with rows are built by the command
+`nextcloud-mcp-server vector-store build-index [--only vector|text]`, a
+short-lived process of its own: a vector index build at one million rows
+peaked at 3.2 GB, more than the server has. It opens the existing table
+directly (no `ensure_ready`, no embedding provider, no BM25 service, no
+preload, never creating a table), reads the dense width from the table,
+checks the primary key and the commit method (resolved as the server
+resolves it, so a `postgres` table opens through the commit store; it never
+declares, registers or retires a table id, and a `postgres` table without a
+version store fails naming `LANCE_VERSION_STORE_DSN`), builds the missing scalar and
+full-text indexes, then rebuilds the vector index through
+`LanceVectorStore.build_vector_index` from the `LANCE_VECTOR_INDEX_*`
+settings (default `IVF_PQ`). Exit codes: 0 built, 1 failed, 2 invalid usage
+or settings.
+
+- *Server start.* `ensure_ready` builds the scalar and full-text indexes
+  only on a table with no rows (a new table, one another server created
+  first, or an existing empty one). On a table with rows that lacks any, it
+  builds none and logs one warning naming the command and the missing
+  columns; searches scan meanwhile. The server never builds the vector index.
+- *Small tables.* Before the vector build the command counts the rows with a
+  dense vector; it needs the larger of the partition count the build uses
+  and, for a `PQ` type, `2 ** num_bits`. Below that the vector index is
+  skipped with a warning: exit 0 without `--only`, exit 1 with
+  `--only vector`. The decision comes from the count, not from a Lance error.
+- *Concurrent commits.* The command takes no lock a server's write waits on;
+  Lance rebases its index commit. Over an append, a delete or an update
+  (`merge_insert`) the index lands and the rows it does not cover are
+  scanned, so rows written during the build are found. Another index commit
+  of the same name is a retryable conflict; a compaction (rewrite) can be
+  retryable or incompatible; an overwrite or restore is incompatible. On a
+  commit conflict the command reopens the latest version and builds the
+  vector index again, up to 3 attempts in all (the text indexes keep their
+  own retry), then exits 1 saying the build lost to a concurrent change. An
+  index commit is atomic, so a failed build leaves the previous index.
+  A running server opens the latest version per call and uses the new index
+  on its next search.
+
+**Index defaults (provisional).** Until a quantization benchmark decides the
+final index type and compression: `LANCE_VECTOR_INDEX_PARTITIONS=auto` is the
+power of two nearest to rows / 3072 at build time, within 16 and 4096 (32 for
+about 100,000 rows, 256 for about a million); PQ uses the largest divisor of
+the dimension at most dimension / 8 as sub-vectors (128 for 1024
+dimensions); `LANCE_NPROBES=auto` is ceil(partitions / 5) of the built index
+(read from the index, not the setting), at least 1; and
+`LANCE_SEARCH_CANDIDATES` is 40. For about 100,000 chunks of 1024 dimensions
+(32 partitions, 7 searched, 40 candidates) recall@10 was 0.993. Larger tables
+were not tested. Explicit positive integers keep working.
+
+**Exact search, hybrid, grouping.** `excerpt` has a positional full-text index
+without stemming or stop-word removal and is matched with `PhraseQuery`;
+`file_path` requires every word. RRF is computed in our code with the same
+`k`; DBSF raises `UnsupportedByStore`. Grouping by `doc_id` over-fetches in our
+code. Images are stored but not searched: a hybrid search with an image
+vector raises `UnsupportedByStore("search_hybrid(image)", "lance")`.
+
+**Known scale limits.** `list_chunks` (and so every page of `search_exact`)
+asks Lance's scanner for the rows in `id` order and at most `limit + 1` of them
+(one extra row tells whether a next page exists), so a page no longer costs
+memory in proportion to the matching rows. A `Phrase` or `TextMatch` filter
+still runs its full-text query first and becomes an `id IN (...)` list of
+every hit: the list, the SQL text and the filter evaluation all grow linearly
+with the number of matches, so a phrase matching a large share of a table of
+hundreds of thousands of chunks makes every such search slow. So in
+`list_chunks` (and `search_exact`'s pages) a `Phrase` / `TextMatch`, or an `Or`
+whose children are all `Phrase` / `TextMatch`, that is the whole filter or a
+direct child of the top-level `And` runs as Lance's own full-text query (an
+`Or` as a `BooleanQuery` of `Occur.SHOULD` clauses), with the rest of the
+filter as `filter`, in one scan. `search_exact`'s phrase-or-path match takes
+this path, so it builds no id list. The scan passes
+`disable_scoring_autoprojection=True`, since it reads rows, not `_score`. The
+id list stays only for full-text nodes nested deeper (under `Not`, or an `Or`
+that mixes other nodes).
+
+### 9. Part 2b: Lance on S3-compatible storage
+
+**Settings.** `LANCE_TABLE_URI` accepts `s3://bucket/prefix`. `LANCE_ENDPOINT`,
+`LANCE_REGION`, `LANCE_ACCESS_KEY_ID` / `LANCE_SECRET_ACCESS_KEY` (both or
+neither), `LANCE_PATH_STYLE` and `LANCE_S3_UNSIGNED_PAYLOAD` reach Lance
+through one function, `lance_settings.storage_options`, and the probe's
+boto3 client is built from the same settings. Without `LANCE_*` keys, login is
+left to the AWS default credential chain (web identity, renewed by Lance).
+That chain reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` first, so those
+set without `LANCE_*` keys stop startup: a key meant for another service is
+never used for the index by accident.
+
+**Probe and commit method.** pylance 15.0.0 uses its conditional-put commit
+handler for `s3://` and does no check of its own. The probe writes
+`<table uri>/_probe/<uuid4>` with `put_object(IfNoneMatch="*")` and creates it
+again. Outcomes: the second create refused with 412 → *honours*
+(`conditional`); accepted → *ignores*; 501 on either → *not supported*; any
+other answer (409, other 4xx/5xx, timeout, network or login error) →
+*unclear*. Only *honours* lets startup go on; *unclear* stops it without
+choosing a method or creating a table. `LANCE_COMMIT=conditional` always
+probes, `auto` probes only before creating a table; an existing table follows
+its recorded method (`_check_writable`). The probe deletes only its own random
+key. *Ignores* and *not supported* select `postgres` under `auto` when a
+version store is set (below).
+
+**Postgres commit store** (`LANCE_COMMIT=postgres`, `commit_store.py`). A
+Lance namespace with `managed_versioning=True`; on a `postgres` table `_ds()`
+and the creation open the table through it (`namespace_client`, `table_id`,
+the shared session), so every read, search and commit of the batching writer
+goes through it, with no change to the writer.
+
+- *Claim and copy.* pylance 15.0.0 stages the manifest at
+  `<final>-<uuid>` and calls `create_table_version`. The namespace inserts
+  `(table id, version)` with that path and size (`lance_table_versions`,
+  unique), then copies only the recorded staging manifest to the final path
+  and points the row at it. A writer whose claim lost raises; Lance takes any
+  error as a conflict and retries at a later version. Staging manifests are
+  never deleted here (cleanup belongs to maintenance).
+- *Unknown outcome.* An error during or after the claim's commit is resolved
+  by reading the row again (bounded tries): our path → success; another path
+  → conflict; no row → claim again; lookups keep failing → raise. A write
+  reported as failed may thus be committed: every store write is repeatable
+  (`merge_insert` on the primary key, deletes by predicate, metadata
+  replacement).
+- *Reader repair.* `describe_table_version`/`list_table_versions` return the
+  recorded path as is, so Lance's reader copies a staging manifest left by a
+  writer that crashed between claim and copy. After an open the store checks
+  the final manifest exists with the recorded size and updates the row, only
+  where it still names that staging path.
+- *Table identity.* `lance_tables` holds one unretired random table id per
+  location, written into the schema metadata (`nextcloud_mcp.table_id`);
+  version rows are keyed by it, never by location (Lance assumes one
+  incarnation owns a prefix). A mismatch between schema and registry stops
+  startup. A registered location with no manifest object left is retired
+  (rows kept) and gets a new id; one with any manifest is never retired.
+- *PgBouncer.* psycopg, a small pool, every statement in a short
+  transaction, `prepare_threshold=None`, no advisory lock, `LISTEN` or `SET`:
+  it works through PgBouncer in transaction mode.
+- *Evidence.* The gate spike ran this design on pylance 15.0.0 and
+  PostgreSQL 18.7, on a local folder and on S3-compatible storage without
+  conditional writes through PgBouncer in transaction mode: competing
+  writers, a lost connection after the claim, a crash between claim and copy
+  and a stalled writer lost no commit and made no duplicate; a control
+  without the unique claim lost commits.
+- *Upgrade blocker.* The pylance 17.0.0 betas refuse `cleanup_old_versions`
+  on a namespace-managed table, so the pin stays `pylance>=15.0.0,<16`.
+
+**Missing table.** A table is missing only when Lance reports
+`DatasetNotFound`, which it raises only for an object-store `NotFound` on the
+manifest. pylance 15.0.0 surfaces it as a `ValueError` whose message starts
+`Dataset at path … was not found` (`is_dataset_not_found`, checked against a
+real missing table in `test_lance_startup.py`). Every other error opening the
+table propagates and creates nothing. The table is created with
+`mode="create"`: when two servers create it at once, the conditional put of
+version 1 lets one win, and the other opens the existing table. Index
+creation conflicts between two creators are retried (each conflict means the
+other made progress).
+
+**Existing tables.** A `dense` or `image` width that differs from the
+configured model stops startup naming both sizes. Scalar and full-text indexes
+that `ensure_ready` would create but that are missing are created at start
+under the write lock; the vector index stays a separate build.
+
+**Session and caches.** The store creates one `lance.Session` for its lifetime
+and passes it to every `lance.dataset(...)` open, so index and metadata caches
+survive between calls. Each call still opens the latest committed version, so
+a version written by another process is seen on the next read, and reads take
+no lock. The caches are bounded by `LANCE_INDEX_CACHE_SIZE_BYTES` (512 MiB) and
+`LANCE_METADATA_CACHE_SIZE_BYTES` (64 MiB), well below pylance's 6 GiB and
+1 GiB, for a 1 GiB pod. 512 MiB keeps every vector partition and the
+full-text indexes of about 100,000 chunks. The cap is Lance's count, not the
+real memory: pylance 15 adds the PQ codebook (1 MiB for 1024 dimensions) to
+every cached partition, about 2.5 MB per partition in total. Measured for
+about 100,000 chunks of 1024 dimensions, the indexes take about 190 MB of real
+memory and the process about 540 MB after the preload and about 620 MB after
+150 searches. Tables above about 100,000 chunks were not tested; a table of
+about a million chunks does not fit a 1 GiB pod. After the preload the store
+logs the cap and `session.index_cache_size_bytes()` at INFO, and a WARNING
+naming `LANCE_INDEX_CACHE_SIZE_BYTES` at 90% of the cap. An index larger than the index cache is evicted in
+part and read again from storage; per `prewarm_index`'s docstring, preloading
+such an index only wastes I/O. The request counts of a search on a reused
+session against a fresh open are measured by `test_lance_s3.py`, a unit test
+against moto 5.2.7 in server mode (which honours `If-None-Match: *` with 412),
+with `io_stats_snapshot()`: on a 50-row table without a vector index, a
+5-nearest search made 4 read requests on the reused session and 5 on a fresh
+open. The same test runs the real probe, creates and writes the table, and
+reopens it from a second store under `auto` (no probe, recorded method).
+
+**Candidates.** `LANCE_SEARCH_CANDIDATES` (default 40) controls
+`refine_factor` of pylance 15.0.0's `nearest` on an indexed search: the index
+returns `refine_factor * k` candidates, with `refine_factor =
+max(1, ceil(candidates / k))`, that are re-ranked with full vectors. So a
+`k` as large as the setting still gets `refine_factor=1`: its results carry
+exact distances, not the approximate ones of the compressed index. Without a
+re-rank, an earlier IVF_PQ benchmark lost recall (recall@10 fell from 1.0 at
+`refine_factor=10` to 0.844 at 1). `0` turns the re-rank off and passes no
+`refine_factor`.
+
+**`last_vector_query`** is removed: tests read the `nearest` argument by
+patching the scan call.
+
+**Preload.** After `ensure_ready`, store creation calls `prewarm_index` in a
+fixed order, whatever order `describe_indices()` gives: `keyword` (every
+hybrid search uses it), the dense vector index when one exists, `excerpt`
+(with positions) and `file_path`. Each call has its own `try`: a failure is
+logged at WARNING with the column, kind, error class and first line, and the
+next index is still loaded; one line names the loaded and missing indexes.
+The scalar `BTREE` indexes of filter columns are not preloaded and load pages
+on first use. `prewarm_index` blocks and
+cannot be cancelled, so it runs in its own thread and the wait is bounded by
+`LANCE_PRELOAD_TIMEOUT_SECONDS` (120): on the limit or an error the store logs
+it and becomes usable with a cold cache; a late end or error is only logged.
+The preload fills the same bounded session, so it stays within the cache
+limit. Only the API server preloads: the `worker` start opens the store, so
+its errors stop the worker, but skips the preload, because the ingest worker
+only writes and never searches. It runs in the background: the lifespan opens
+the store, so its errors stop startup, then starts the preload and goes on,
+so the server answers `/health/live` and requests (with a cold cache) while
+it runs. `/health/ready` reads the store's in-memory `preload_state` (no store
+call) and answers 503 with `checks.lance_preload = "pending"` until the
+preload ends: `done` (every index loaded), `partial` (some loaded, some
+not), `failed` (none loaded) or `timed_out`, each of them ready; Qdrant
+readiness is unchanged.
+
+**Metrics** (`observability/metrics.py`, no tenant, user, collection or
+document labels): `mcp_vector_store_commits_total{store, result}` per Lance
+commit attempt, not per store call: `success`, `failed`, or `conflict`
+for an attempt of a read-derived write (§8 "Commit conflicts") that failed
+with a commit conflict, once per attempt, retried rounds included. Calls
+that keep Lance's own retries report no conflict: pylance 15.0.0 retries
+those inside the call, so such a commit that returns counts as `success`;
+`mcp_vector_store_commit_duration_seconds{store}` per Lance commit,
+`mcp_vector_store_commit_operations{store}` (the number of store operations
+in each Lance commit; buckets from 1 to 2000), and
+`mcp_vector_store_search_duration_seconds{store, kind}` with `kind` one of
+`dense`, `keyword`, `hybrid`, `exact`. The Lance store exports them; Qdrant
+exports no commit metrics.
+
+
+### 7. Part 1b: the search path on the protocol
+
+- **Neutral factory.** Callers get their store from
+  `vector.store.factory.get_vector_store()`, which picks the store for
+  `VECTOR_BACKEND` and imports it inside the function, so importing
+  `vector.store` and the factory still loads no store library. Image
+  readiness is `vector.store.factory.image_vector_ready()`. Tests put a fake
+  or in-memory store in place with `set_vector_store_override`. The boundary
+  test fails when a module outside `vector/store/` imports
+  `vector.store.qdrant` (not-yet-migrated modules aside), so a caller cannot
+  bind itself to Qdrant through the store package either.
+- **Neutral filters for images and placeholders.**
+  `payload_keys.exclude_image_points()` (`Not(Eq("vector_kind", "image"))`)
+  and `payload_keys.placeholder_filter()` (`Eq("is_placeholder", False)`).
+  `vector/placeholder.py` derives its Qdrant forms from them with
+  `to_qdrant_filter` until Part 1c moves its callers. The image-exclusion
+  guard treats the protocol reads (`list_chunks`, `count`, `search_*`) called
+  outside `vector/store/` as reads, so it keeps failing closed for migrated
+  callers.
+- **`search_exact` pages with a cursor.** It returns an id-ordered
+  `ChunkPage` of matching chunks (`request.limit` per page, a `next_cursor`
+  until the last page) and does no grouping: `group_by_document` is refused.
+  The caller (`search/exact.py`) keeps its loop, its document and chunk caps,
+  its `truncated` flag and its first-chunk-per-document rule. Phrase matching
+  stays behind `search_exact`, so a full-text store can map it to a phrase
+  query.
+- **`fields` projection.** `list_chunks`, `get_chunks` and `search_exact`
+  take an optional `fields`; only those payload keys come back (Qdrant:
+  `with_payload=[...]`), and the full payload without it.
+- **The store hides its marker points.** The collection-metadata point and
+  the doc_id-backfill marker are not chunks. The Qdrant store drops them by
+  point id (`must_not` with `HasIdCondition`) in `list_chunks`, `count`,
+  `search_exact` and every search, and `stats().chunks` leaves them out. Not
+  by payload filter: `is_sentinel` has no payload index, the backfill marker
+  has no such field, and Qdrant's strict mode answers HTTP 400 to a filter
+  on an unindexed field. Only `get_collection_metadata` /
+  `set_collection_metadata` (and the backfill code) see them.
+- **`UnsupportedByStore` is a client error.** Every search surface reports it
+  instead of returning an empty result or a generic failure: the MCP tool
+  `nc_semantic_search` raises an `MCPError` naming the operation and the
+  store, the REST search endpoints answer 422 with
+  `{"error": "unsupported_by_store", "operation": ..., "store": ...}`, and
+  every other caller of a search algorithm lets it propagate.
+
+### 10. Moving an index is not the server's job
+
+The server reads and writes the one store its settings name. It has no command
+that copies an index, no notion of a move in progress, no write pause and no
+startup check for one. An earlier version of this ADR planned those as Part 3.
+
+Whoever operates the server moves an index from outside, the way a collection
+is moved between two Qdrant clusters: create the target, copy, verify, change
+the settings, restart the server, and delete the source only after the server
+answers from the target.
+
+- **The settings change only after the copy is verified.** With an empty or
+  missing target the server does what it does on a first start: it creates the
+  table or collection and indexes everything again.
+- **The table format stays defined here.** A copy tool imports
+  `vector/store/` as a library, at the version of the server that will read
+  the target, and does not write the format a second time. Columns, id encoding
+  and keyword tokens can then not drift apart.
+- **Changes made during a copy** are left to the scanner, which compares the
+  index with Nextcloud after the restart. This is expected, not yet tested for
+  every kind of change. The operator's move must test it before it is used.
+
+### 11. Maintenance: compaction, index updates and version cleanup
+
+`vector-store maintain` and the in-process schedule run the same code
+(`vector/store/lance/maintenance.py`).
+
+- **Order.** Open the table (a `postgres` table completes a claimed version
+  whose manifest was not copied yet; a failure stops the run before anything
+  is removed), `compact_files(materialize_deletions_threshold=0)`,
+  `optimize_indices()`, on a `postgres` table the removal of the version rows
+  older than `LANCE_VERSION_RETENTION` (never the latest), then
+  `cleanup_old_versions` for the versions older than the same cut-off. The threshold of
+  0 rewrites a fragment with a single deleted row; with Lance's default (10%)
+  the deleted text stays in the data file. Rows go before files: a crash in
+  between leaves every listed version openable, and the next run removes the
+  files. In the other order the store would list versions that can no longer
+  be opened.
+- **One cut-off per run.** The cut-off (now minus `LANCE_VERSION_RETENTION`)
+  is taken once, before the version rows are removed. Each
+  `cleanup_old_versions` call gets `older_than` = now minus that cut-off, because
+  Lance counts `older_than` back from the moment of the call. Otherwise a
+  version that passes the retention age between the two steps would lose its
+  files while its row stays, and since `versions()` lists only the manifests
+  still in storage, no later run would remove that row. Row removal also drops
+  rows below the oldest version storage still lists (rows left over from
+  earlier runs), never the latest.
+- **No `delete_unverified`.** Files of a write that never committed are
+  removed only by Lance's own 7-day rule, on every kind of table; there is
+  no fence or write pause.
+- **`failed_deletes`.** pylance 15 does not raise when the storage refuses a
+  delete; it counts it. A count above 0 calls the cleanup again, up to 3
+  calls with a short backoff, then the run fails and records no success.
+  Two cleanups at once are harmless: a file that is already gone counts as
+  removed. A step that fails with a retryable commit conflict (compaction or
+  an index update against a concurrent write) is repeated up to 3 times.
+- **Claim.** One run per table at a time across processes: a row in the
+  server's database, 15 minutes long, renewed every minute by the running
+  process and released when the run ends. A run that finds a valid claim is
+  skipped. Statements run in short transactions without session state, so
+  they work through PgBouncer in transaction mode. A claim that expires too
+  early lets two runs overlap, which is harmless for the reasons above.
+- **Second due check.** A scheduled run reads the last success again after it
+  takes the claim and stops (skipped) when another replica finished a run
+  meanwhile. The command does not check.
+- **No write lock.** Maintenance never holds the batching writer. Writes keep
+  committing; a write that conflicts with a compaction or an index update is
+  retried by Lance's own conflict retries, or fails with an error to its
+  caller.
+- **Read retry.** A read that opened a version whose files the cleanup has
+  just removed fails with Lance's "not found" error. On a quiet table the
+  version just replaced can already be older than the retention. Such a read
+  or search opens the latest version and tries once more; a second failure
+  is raised. Only Lance's "not found" on a data, deletion or index file
+  triggers the retry, not a permission, network or other error.
+- **Upgrade blocker.** The pylance 17.0.0 betas refuse `cleanup_old_versions`
+  on a namespace-managed table, so the pin stays below 16.
+- **Memory.** `optimize_indices` in pylance 15.0.0 adds new rows to the
+  existing indexes without retraining by default; its work is split into
+  tasks bounded by `max_rows_per_task`. The in-process run uses the memory of
+  the process it runs in (the worker, or the API server). To move it to a
+  separate job with its own memory limit, set `LANCE_MAINTENANCE_INTERVAL=0`
+  and run `vector-store maintain` from an external scheduler.
+
+## Generalisation table
+
+How each Qdrant call or filter the server uses maps onto Lance, and why.
+
+| Current call or filter | Lance | Decision and reason |
+| --- | --- | --- |
+| `upsert` | `merge_insert` on id | Fits; batched, because each call is a table version. |
+| `retrieve` by ids | scan with `id IN (...)` and a scalar index | Fits; a scalar index keeps it a lookup. |
+| `scroll` with offset | ordered scan with `id > cursor` | Fits but slower; the protocol pages by id so both stores give a stable order. |
+| `count` | `count_rows(filter)` | Fits directly. |
+| `delete` by filter | `delete(predicate)` | Fits; one version per call, so callers batch. |
+| `set_payload` | `update(where, values)` | Fits only when batched, hence `update_payloads` takes a batch. |
+| dense `query_points` | `nearest` with `prefilter=True` | Fits; narrow access filters use an exact scan (`use_index=False`) below a threshold measured by #2690, because an approximate index can miss rows under a narrow prefilter without saying so. |
+| `score_threshold` (dense, fused, image floor) | distance filter on the result | Fits; applied in the store, the fused one after our own fusion. |
+| `query_points_groups` by `doc_id` | no grouping | Slower fallback: over-fetch and group in our code (`grouping=client`). |
+| BM25 sparse vectors, several languages (`BM25_LANGUAGES`) | no sparse index; one language per full-text index | `keyword_ranking=full_text` on a keyword column of term-id tokens repeated by their recovered counts (§8); the sparse vector is still stored so a move keeps it. |
+| prefetch with RRF | not built in | Slower fallback: RRF in our code with the same `k`, so rankings match. |
+| DBSF | not built in | `UnsupportedByStore` on Lance: DBSF normalises score distributions in a store-specific way, so a client-side copy would only pretend to be the same. RRF is the default. |
+| `must_not` (negation) | `!=` drops null rows | Fits with the null-safe form (§2). |
+| `MatchPhrase` on `excerpt` | `PhraseQuery` on an index with `with_position=True`, `stem=False`, `remove_stop_words=False` | Fits; whole-word matching as today ("art" does not match "party"), and it finds rows added after the index was built. |
+| `MatchText` on `file_path` | full-text match with every word required | Fits; the same rule as Qdrant's word match. |
+| `MatchAny`, `Range`, equals, `IsEmpty` | SQL predicates (`IN`, array-has-any, comparisons, `IS NULL` or empty list) | Fits; plain predicates. |
+| image vector (ADR-042), added lazily | nullable column at table creation, or `add_columns` | Fits (`image_vectors`): stored and read back; not searched on Lance (`image_search=False`). |
+| payload indexes | scalar BTREE / BITMAP / LABEL_LIST, FTS index | Fits; each Qdrant payload index has a Lance counterpart. |
+| reads that must see the latest write (`wait=True`) | a reader sees a new version only after it refreshes | `read_after_write=after_refresh`; the Lance store resolves the latest version before each search, so deletions and permission changes apply to the next search. |
+| collection info for metrics | different stats | `stats` is store-specific; Qdrant-only metrics are left out on Lance. |
+
+If Part 2 finds that a row cannot be met, this ADR says so and why; the
+protocol is not forced to cover it.
+
+## Consequences
+
+- One conformance suite (`tests/unit/vector/store/test_store_conformance.py`)
+  runs against every store, parametrised by store; Part 2 adds Lance as a
+  second parameter and asserts its capability differences rather than
+  skipping them.
+- Until Parts 1b and 1c land, most modules still call Qdrant directly; the
+  boundary test's list makes that debt visible and stops it from growing.
+- Batched payload writes change call shapes in the write paths (Part 1c), not
+  the final payloads.

@@ -15,6 +15,7 @@ import difflib
 import functools
 import logging
 import logging.config
+import math
 import os
 import re
 import socket
@@ -26,6 +27,7 @@ from typing import Any
 
 from dynaconf import Dynaconf, Validator
 
+from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.utils.parsing import parse_bool, split_csv
 
 logger = logging.getLogger(__name__)
@@ -210,8 +212,15 @@ _DEFAULTS: dict[str, Any] = {
     # Internal URL override for webhook registration; wins over
     # NEXTCLOUD_MCP_SERVER_URL when set (e.g. split internal/external URLs).
     "webhook_internal_url": None,
+    # Bearer token for GET /internal/vector-store/status; unset (the default)
+    # leaves the route unregistered (404).
+    "vector_store_status_token": None,
     # Vector sync
     "vector_sync_scan_interval": 300,
+    # The scanner writes placeholders in groups: at this many documents, or
+    # once the oldest has waited this many seconds (ADR-047 §8).
+    "vector_scan_placeholder_group_size": 100,
+    "vector_scan_placeholder_max_wait_seconds": 5,
     "vector_sync_processor_workers": 3,
     # Consecutive failed index attempts (embed / Qdrant / transport — NOT a
     # parse failure, which is terminal on the first try) before a document is
@@ -274,6 +283,32 @@ _DEFAULTS: dict[str, Any] = {
     "vector_sync_empty_discovery_delete_threshold": 3,
     # Verify-on-read concurrency cap (ADR-019)
     "verification_concurrency": 20,
+    # Vector store backend (ADR-047): "qdrant" or "lance"
+    "vector_backend": "qdrant",
+    # Lance store on a local folder (VECTOR_BACKEND=lance)
+    "lance_table_uri": None,
+    "lance_exact_scan_max_rows": 1000,
+    "lance_nprobes": "auto",
+    "lance_vector_index_type": "IVF_PQ",
+    "lance_vector_index_partitions": "auto",
+    "lance_vector_index_num_bits": 8,
+    "lance_vector_index_sample_rate": 64,
+    "lance_endpoint": None,
+    "lance_region": None,
+    "lance_access_key_id": None,
+    "lance_secret_access_key": None,
+    "lance_path_style": False,
+    "lance_s3_unsigned_payload": False,
+    "lance_commit": "auto",
+    "lance_version_store_dsn": None,
+    "lance_index_cache_size_bytes": 512 * 1024 * 1024,
+    "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
+    "lance_preload_timeout_seconds": 120,
+    "lance_search_candidates": 40,
+    "lance_write_batch_max_rows": 1000,
+    "lance_write_conflict_rounds": 5,
+    "lance_version_retention": "1d",
+    "lance_maintenance_interval": "1d",
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1251,6 +1286,24 @@ def get_document_processor_config() -> dict[str, Any]:
     return config
 
 
+def _positive_number(name: str, value: object, *, integer: bool = False) -> float:
+    """Return ``value`` as a positive number, or raise ``ValueError`` naming it."""
+    kind = "a positive integer" if integer else "a positive number"
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be {kind}; got {value!r}")
+    try:
+        number = float(str(value).strip())
+    except ValueError:
+        raise ValueError(f"{name} must be {kind}; got {value!r}") from None
+    if (
+        not math.isfinite(number)
+        or number <= 0
+        or (integer and not number.is_integer())
+    ):
+        raise ValueError(f"{name} must be {kind}; got {value!r}")
+    return number
+
+
 @dataclass
 class Settings:
     """Application settings from environment variables."""
@@ -1393,6 +1446,9 @@ class Settings:
     # let any caller delete/re-index other users' embeddings. Vector sync still
     # works via the polling scanner when this is unset.
     webhook_secret: str | None = None
+    # Bearer token for GET /internal/vector-store/status (Deck #2699). The
+    # route is registered only when vector sync is enabled and this is set.
+    vector_store_status_token: str | None = None
     # Internal URL override for webhook registration. Highest-priority
     # source for the URL we register with NC (above
     # nextcloud_mcp_server_url and the docker-detection fallback).
@@ -1401,6 +1457,10 @@ class Settings:
     # Vector sync settings (ADR-007)
     vector_sync_enabled: bool = False
     vector_sync_scan_interval: int = 300  # seconds (5 minutes)
+    # Placeholder groups of the scanner (ADR-047 §8): written at this many
+    # documents, or when the oldest has waited this many seconds.
+    vector_scan_placeholder_group_size: int = 100
+    vector_scan_placeholder_max_wait_seconds: float = 5.0
     vector_sync_processor_workers: int = 3
     # Consecutive failed index attempts before a document is dead-lettered
     # (GH #1345). A parse failure is terminal on its first attempt; an
@@ -1468,6 +1528,129 @@ class Settings:
     # narrow that; set it empty to index no files at all.
     vector_sync_indexable_mime_types: str | None = None
 
+    def _validate_lance_settings(self) -> None:
+        """Startup checks of the LANCE_* settings (ADR-047, local folder)."""
+        lance_fields = {
+            "LANCE_EXACT_SCAN_MAX_ROWS": (self.lance_exact_scan_max_rows, 1000),
+            "LANCE_VECTOR_INDEX_NUM_BITS": (self.lance_vector_index_num_bits, 8),
+            "LANCE_VECTOR_INDEX_SAMPLE_RATE": (
+                self.lance_vector_index_sample_rate,
+                64,
+            ),
+            "LANCE_WRITE_BATCH_MAX_ROWS": (self.lance_write_batch_max_rows, 1000),
+            "LANCE_WRITE_CONFLICT_ROUNDS": (self.lance_write_conflict_rounds, 5),
+        }
+        if self.vector_backend != "lance":
+            changed = [
+                name
+                for name, (value, default) in lance_fields.items()
+                if value != default
+            ]
+            if self.lance_table_uri:
+                changed.insert(0, "LANCE_TABLE_URI")
+            for name, value in (
+                ("LANCE_NPROBES", self.lance_nprobes),
+                ("LANCE_VECTOR_INDEX_PARTITIONS", self.lance_vector_index_partitions),
+            ):
+                if not lance_options.is_auto(value):
+                    changed.append(name)
+            if self.lance_vector_index_type != "IVF_PQ":
+                changed.append("LANCE_VECTOR_INDEX_TYPE")
+            for name, value in (
+                ("LANCE_ENDPOINT", self.lance_endpoint),
+                ("LANCE_REGION", self.lance_region),
+                ("LANCE_ACCESS_KEY_ID", self.lance_access_key_id),
+                ("LANCE_SECRET_ACCESS_KEY", self.lance_secret_access_key),
+                ("LANCE_PATH_STYLE", self.lance_path_style),
+                ("LANCE_S3_UNSIGNED_PAYLOAD", self.lance_s3_unsigned_payload),
+            ):
+                if value:
+                    changed.append(name)
+            if self.lance_commit != "auto":
+                changed.append("LANCE_COMMIT")
+            if self.lance_version_store_dsn:
+                changed.append("LANCE_VERSION_STORE_DSN")
+            if changed:
+                logger.warning(
+                    "%s set while VECTOR_BACKEND=%s; the LANCE_* settings apply "
+                    "only to VECTOR_BACKEND=lance and are ignored",
+                    ", ".join(changed),
+                    self.vector_backend,
+                )
+            return
+        uri = (self.lance_table_uri or "").strip()
+        if not uri:
+            raise ValueError(
+                "LANCE_TABLE_URI is required with VECTOR_BACKEND=lance: "
+                "give a local folder path, a file:// URI or an s3:// URI"
+            )
+        lance_options.check_table_uri(uri)
+        lance_options.check_commit_mode(self.lance_commit)
+        self.lance_version_retention_seconds()
+        self.lance_maintenance_interval_seconds()
+        dsn = self.lance_version_store_url()
+        if self.lance_commit == "postgres" and dsn is None:
+            raise lance_options.no_version_store_error()
+        if lance_options.is_s3(uri):
+            lance_options.check_credentials(self.lance_s3_settings())
+        if self.lance_vector_index_type not in lance_options.VECTOR_INDEX_TYPES:
+            raise ValueError(
+                "LANCE_VECTOR_INDEX_TYPE must be one of: "
+                f"{', '.join(lance_options.VECTOR_INDEX_TYPES)}; "
+                f"got {self.lance_vector_index_type!r}"
+            )
+        for name, (value, _default) in lance_fields.items():
+            lance_options.check_positive(name, value)
+        lance_options.check_auto_or_positive("LANCE_NPROBES", self.lance_nprobes)
+        lance_options.check_auto_or_positive(
+            "LANCE_VECTOR_INDEX_PARTITIONS", self.lance_vector_index_partitions
+        )
+        for name, value in (
+            ("LANCE_INDEX_CACHE_SIZE_BYTES", self.lance_index_cache_size_bytes),
+            ("LANCE_METADATA_CACHE_SIZE_BYTES", self.lance_metadata_cache_size_bytes),
+            ("LANCE_PRELOAD_TIMEOUT_SECONDS", self.lance_preload_timeout_seconds),
+        ):
+            lance_options.check_positive(name, value)
+        candidates = self.lance_search_candidates
+        if (
+            isinstance(candidates, bool)
+            or not isinstance(candidates, int)
+            or candidates < 0
+        ):
+            raise ValueError(
+                "LANCE_SEARCH_CANDIDATES must be 0 or a positive integer; "
+                f"got {candidates!r}"
+            )
+
+    def lance_s3_settings(self) -> lance_options.S3Settings:
+        """The S3 settings of an s3:// LANCE_TABLE_URI (store and probe)."""
+        return lance_options.S3Settings(
+            endpoint=self.lance_endpoint or None,
+            region=self.lance_region or None,
+            access_key_id=self.lance_access_key_id or None,
+            secret_access_key=self.lance_secret_access_key or None,
+            path_style=bool(self.lance_path_style),
+            unsigned_payload=bool(self.lance_s3_unsigned_payload),
+        )
+
+    def lance_version_retention_seconds(self) -> int:
+        """LANCE_VERSION_RETENTION in seconds; ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_VERSION_RETENTION", self.lance_version_retention
+        )
+
+    def lance_maintenance_interval_seconds(self) -> int:
+        """LANCE_MAINTENANCE_INTERVAL in seconds (0 = off); ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_MAINTENANCE_INTERVAL", self.lance_maintenance_interval
+        )
+
+    def lance_version_store_url(self) -> str | None:
+        """The libpq DSN of the Lance commit store, or None (no Postgres)."""
+        return lance_options.version_store_dsn(
+            self.lance_version_store_dsn, get_database_url()
+        )
+
     @property
     def indexable_mime_types(self) -> tuple[str, ...]:
         """The MIME types discovery enqueues, sorted, blanks dropped."""
@@ -1513,6 +1696,47 @@ class Settings:
     # Nextcloud backend struggles with the parallel load; raise it on a
     # healthy connection to speed up large result pages.
     verification_concurrency: int = 20
+
+    # Vector store backend (ADR-047): which store holds the search index.
+    vector_backend: str = "qdrant"
+
+    # Lance store (VECTOR_BACKEND=lance, ADR-047). Local folder only: object
+    # storage is not available yet. LANCE_EXACT_SCAN_MAX_ROWS=1000 is
+    # provisional until it is measured on object storage.
+    lance_table_uri: str | None = None
+    lance_exact_scan_max_rows: int = 1000
+    # "auto" (the default) or a positive integer: ceil(partitions / 5) of the
+    # built index, and the power of two nearest to rows / 3072 (16 to 4096).
+    lance_nprobes: int | str = "auto"
+    lance_vector_index_type: str = "IVF_PQ"
+    lance_vector_index_partitions: int | str = "auto"
+    lance_vector_index_num_bits: int = 8
+    lance_vector_index_sample_rate: int = 64
+    # S3-compatible storage with conditional writes (an s3:// LANCE_TABLE_URI).
+    lance_endpoint: str | None = None
+    lance_region: str | None = None
+    lance_access_key_id: str | None = None
+    lance_secret_access_key: str | None = None
+    lance_path_style: bool = False
+    lance_s3_unsigned_payload: bool = False
+    lance_commit: str = "auto"
+    # The commit store of LANCE_COMMIT=postgres; defaults to a Postgres
+    # DATABASE_URL (``lance_version_store_url``).
+    lance_version_store_dsn: str | None = None
+    # Shared lance.Session caches and the index preload at start.
+    lance_index_cache_size_bytes: int = 512 * 1024 * 1024
+    lance_metadata_cache_size_bytes: int = 64 * 1024 * 1024
+    lance_preload_timeout_seconds: int = 120
+    # Candidates the dense search re-ranks with full vectors; 0 = off.
+    lance_search_candidates: int = 40
+    # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).
+    lance_write_batch_max_rows: int = 1000
+    # Commits one read-derived payload update may make after conflicts.
+    lance_write_conflict_rounds: int = 5
+    # Maintenance (ADR-047 §10): versions older than the retention are
+    # removed; the in-process schedule runs once per interval (0 = off).
+    lance_version_retention: str | int = "1d"
+    lance_maintenance_interval: str | int = "1d"
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333
@@ -1891,6 +2115,18 @@ class Settings:
     def __post_init__(self):
         """Validate configuration and set defaults."""
 
+        self.vector_scan_placeholder_group_size = int(
+            _positive_number(
+                "VECTOR_SCAN_PLACEHOLDER_GROUP_SIZE",
+                self.vector_scan_placeholder_group_size,
+                integer=True,
+            )
+        )
+        self.vector_scan_placeholder_max_wait_seconds = _positive_number(
+            "VECTOR_SCAN_PLACEHOLDER_MAX_WAIT_SECONDS",
+            self.vector_scan_placeholder_max_wait_seconds,
+        )
+
         # Validate SSL/TLS configuration
         if not self.nextcloud_verify_ssl:
             logger.warning(
@@ -1952,6 +2188,16 @@ class Settings:
             raise ValueError(
                 f"DATABASE_MAX_OVERFLOW must be >= 0; got {self.database_max_overflow}"
             )
+
+        # VECTOR_BACKEND (ADR-047). Keep the list in step with
+        # vector.store.VECTOR_BACKENDS, which is not imported here so the
+        # config module stays free of the vector package.
+        if self.vector_backend not in ("qdrant", "lance"):
+            raise ValueError(
+                "VECTOR_BACKEND must be one of: qdrant, lance; "
+                f"got {self.vector_backend!r}"
+            )
+        self._validate_lance_settings()
 
         # Ensure mutual exclusivity
         if self.qdrant_url and self.qdrant_location:

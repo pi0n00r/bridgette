@@ -1,6 +1,6 @@
 [project]
 name = "nextcloud-mcp-server"
-version = "0.279.3"
+version = "0.300.1"
 description = "Model Context Protocol (MCP) server for Nextcloud integration - enables AI assistants to interact with Nextcloud data"
 authors = [
     {name = "Chris Coutinho", email = "chris@coutinho.io"}
@@ -12,7 +12,7 @@ keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude",
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
     # Released in lockstep: commitizen bumps this pin with the version.
-    "nextcloud-client==0.279.3",
+    "nextcloud-client==0.300.1",
     "mcp[cli] (>=2.4,<2.5)",
     "httpx2>=2.5.0",
     "jsonschema>=4.26.0,<5.0", # Personal live operation input validation
@@ -188,6 +188,9 @@ dev = [
     # published package; the dev group (synced by default) pulls it in so a
     # plain `uv run` / `uv sync` does not strip it from the environment.
     "nextcloud-mcp-server[semantic]",
+    # The Lance store (VECTOR_BACKEND=lance) is an optional extra too; the unit
+    # conformance suite and `ty check` need pylance and pyarrow installed.
+    "nextcloud-mcp-server[lance]",
     # The suite still covers SAR across core (status, scopes, the provider
     # pact's SAR states), so the dev environment installs it.
     "nextcloud-mcp-sar",
@@ -233,6 +236,7 @@ dev = [
     # Upper bound is renovate-managed (one minor at a time), so a bump arrives
     # as a PR whose CI run shows whether new strategies/shrinking surface failures.
     "hypothesis>=6.179,<6.180",
+    "moto[server]>=5.2.7",
 ]
 # Local-only lint tools, kept out of the default `dev` group on purpose.
 # actionlint-py ships only an sdist, which downloads the actionlint binary when
@@ -282,6 +286,22 @@ documents = [
     "python-docx>=1.2.0",
     "openpyxl>=3.1.5",
     "olefile>=0.47",
+]
+# Lance vector store on a local folder (VECTOR_BACKEND=lance, ADR-047).
+# Imported only by the factory when that backend is chosen. Capped below 16:
+# later betas refuse cleanup for a custom version store.
+lance = [
+    "nextcloud-mcp-server[semantic]",
+    "pylance>=15.0.0,<16",
+    # The store builds Arrow schemas and tables itself; pylance needs >=14.
+    "pyarrow>=14",
+    # The Postgres commit store implements LanceNamespace and returns its
+    # response models; both ship with pylance, pinned here as direct imports.
+    "lance-namespace>=0.13.0,<0.14",
+    "lance-namespace-urllib3-client>=0.13.0,<0.14",
+    # The conditional-write probe (put_object IfNoneMatch, botocore 1.35.2).
+    "boto3>=1.35.0",
+    "botocore>=1.35.2",
 ]
 postgres = [
     # Capped in lockstep with the dev group, see the note there.

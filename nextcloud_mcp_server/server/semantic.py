@@ -19,6 +19,8 @@ from httpx2 import RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
     ToolAnnotations,
 )
 from pydantic import Field
@@ -71,13 +73,14 @@ from nextcloud_mcp_server.search.selection import (
 from nextcloud_mcp_server.search.verification import verify_search_results
 from nextcloud_mcp_server.usage.search import record_search_usage
 from nextcloud_mcp_server.utils.validation import parse_modified_timestamp
-from nextcloud_mcp_server.vector.metrics_publisher import (
+from nextcloud_mcp_server.vector.status_counts import (
     ImageCounts,
     count_images_or_zero,
     count_indexed,
     estimate_hybrid_vector_bytes,
 )
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.types import UnsupportedByStore
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / lazy-import guard
     from nextcloud_client import NextcloudClient
@@ -147,11 +150,11 @@ def _parse_modified_bounds(
             modified_before, param_name="modified_before"
         )
     except ValueError as exc:
-        raise MCPError(code=-1, message=str(exc)) from exc
+        raise MCPError(code=INVALID_PARAMS, message=str(exc)) from exc
 
     if after_ts is not None and before_ts is not None and after_ts > before_ts:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=(
                 "modified_after must be <= modified_before "
                 f"(got modified_after={modified_after!r}, "
@@ -564,17 +567,18 @@ def _check_algorithm_options(
     if algorithm == "exact":
         if rerank:
             raise MCPError(
-                code=-1, message="rerank does not apply to algorithm='exact'"
+                code=INVALID_PARAMS,
+                message="rerank does not apply to algorithm='exact'",
             )
         if score_threshold:
             raise MCPError(
-                code=-1,
+                code=INVALID_PARAMS,
                 message="score_threshold does not apply to algorithm='exact'",
             )
         return "document"
     if offset:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=(
                 "offset is supported only for algorithm='exact'; ranked "
                 "results are not stable across pages, so raise limit instead"
@@ -582,7 +586,7 @@ def _check_algorithm_options(
         )
     if algorithm == "semantic" and granularity == GRANULARITY_DOCUMENT:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=(
                 "granularity='document' needs algorithm 'hybrid', 'bm25' or "
                 "'exact'; 'semantic' returns passages only"
@@ -864,7 +868,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # Check that vector sync is enabled — search queries the Qdrant index.
     if not settings.vector_sync_enabled:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message="Cross-app search requires VECTOR_SYNC_ENABLED=true",
         )
 
@@ -890,7 +894,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # a different case — that degrades, and the response says so.)
     if rerank and not rerank_available(settings):
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=(
                 "Reranking is not configured on this server. Set "
                 "SEARCH_RERANK_ENABLED=true (requires "
@@ -919,11 +923,11 @@ async def nc_semantic_search(  # NOSONAR(S107)
         )
     except FolderNotFoundError as e:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=f"path_prefixes folder(s) not found: {', '.join(e.folders)}",
         ) from e
     except FolderLookupError as e:
-        raise MCPError(code=-1, message=str(e)) from e
+        raise MCPError(code=INTERNAL_ERROR, message=str(e)) from e
 
     # Expand the caller's identity to every owner whose content they
     # have read access to via Nextcloud shares. Lets a user find files
@@ -1173,12 +1177,24 @@ async def nc_semantic_search(  # NOSONAR(S107)
         error_msg = str(e)
         if "No embedding provider configured" in error_msg:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Embedding service not configured. Set OLLAMA_BASE_URL environment variable.",
             )
-        raise MCPError(code=-1, message=f"Configuration error: {error_msg}")
+        raise MCPError(code=INTERNAL_ERROR, message=f"Configuration error: {error_msg}")
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error during search: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error during search: {str(e)}"
+        )
+    except UnsupportedByStore as e:
+        # A client error naming the operation and the store (ADR-047), caught
+        # before the catch-all so it never reads as a generic failure.
+        raise MCPError(
+            code=INTERNAL_ERROR,
+            message=(
+                f"Search not supported: operation {e.operation!r} is not "
+                f"supported by the {e.store!r} vector store"
+            ),
+        )
     except Exception as e:
         # Genuinely-unexpected bucket (after the ValueError / RequestError
         # cases above). We convert it to an MCPError so the reason survives:
@@ -1188,7 +1204,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
         # <name>". Neither path logs a server-side traceback, so — like the
         # sampling catch-all below — keep the stack here for triage.
         logger.exception("Search error: %s", e)
-        raise MCPError(code=-1, message=f"Search failed: {str(e)}")
+        raise MCPError(code=INTERNAL_ERROR, message=f"Search failed: {str(e)}")
     finally:
         # One sample per search, on every exit path. Paired with the
         # identical call in api/visualization.py so the MCP and HTTP
@@ -1261,10 +1277,8 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
         estimated_vector_bytes = 0
         images = ImageCounts()
         try:
-            qdrant_client = await get_qdrant_client()
-            indexed_documents, indexed_chunks = await count_indexed(
-                qdrant_client, settings.get_collection_name()
-            )
+            store = await get_vector_store()
+            indexed_documents, indexed_chunks = await count_indexed(store)
             # Hybrid chunks (dense-bearing) drive the vector-RAM footprint;
             # keyword-index chunks are sparse-only and cost no dense RAM (#624).
             # Shared helper so this and the HTTP status route can't drift.
@@ -1272,16 +1286,12 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
                 hybrid_chunks,
                 estimated_vector_bytes,
             ) = await estimate_hybrid_vector_bytes(
-                qdrant_client,
-                settings.get_collection_name(),
-                settings.vector_ram_hnsw_overhead_factor,
+                store, settings.vector_ram_hnsw_overhead_factor
             )
             # Last, and zeros on its own failure: the image figures can't take
             # the text ones down with them. Image-only files have no
             # chunk_index == 0 point to be counted by.
-            images = await count_images_or_zero(
-                qdrant_client, settings.get_collection_name()
-            )
+            images = await count_images_or_zero(store)
             indexed_documents += images.image_only
         except Exception as e:
             logger.warning(
@@ -1313,7 +1323,7 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
     except Exception as e:
         logger.error("Error getting vector sync status: %s", e)
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to retrieve vector sync status: {str(e)}",
         )
 

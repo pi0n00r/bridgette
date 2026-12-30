@@ -18,6 +18,7 @@ from qdrant_client import models as m
 
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.processor import prune_stale_chunks
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -67,7 +68,10 @@ async def test_prune_spares_the_image_point_on_a_server():
         )
 
         await prune_stale_chunks(
-            client, collection_name=name, doc_id="7", doc_type="file", kept_chunks=1
+            QdrantVectorStore(client, name),
+            doc_id="7",
+            doc_type="file",
+            kept_chunks=1,
         )
         points, _ = await client.scroll(name, limit=10)
         assert {str(p.id) for p in points} == {"1", image_id}
@@ -90,8 +94,9 @@ async def test_prune_spares_the_image_point_on_a_server():
 
 async def test_count_images_on_a_server():
     """Step 4c's counts, incl. ``must_not is_empty`` + ``should``, on a server."""
-    from nextcloud_mcp_server.vector.metrics_publisher import count_images
-    from nextcloud_mcp_server.vector.qdrant_client import _PAYLOAD_INDEX_FIELDS
+    from nextcloud_mcp_server.vector.status_counts import count_images
+    from nextcloud_mcp_server.vector.store.qdrant.client import _PAYLOAD_INDEX_FIELDS
+    from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
     from tests.unit.vector.test_image_counts import image_count_points
 
     client = AsyncQdrantClient(url=_URL, api_key=_API_KEY, https=False)
@@ -115,7 +120,7 @@ async def test_count_images_on_a_server():
             ],
             wait=True,
         )
-        assert await count_images(client, name) == expected
+        assert await count_images(QdrantVectorStore(client, name)) == expected
     finally:
         await client.delete_collection(name)
         await client.close()

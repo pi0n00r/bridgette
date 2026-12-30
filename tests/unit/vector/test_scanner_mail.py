@@ -42,7 +42,7 @@ _UP_TO_DATE = {
 
 def _patch_incremental(mocker, *, indexed_ids, existing_metadata, interval=1):
     """Patch the Qdrant-facing helpers for the incremental scan path."""
-    mocker.patch.object(scanner_module, "get_qdrant_client", new=AsyncMock())
+    mocker.patch.object(scanner_module, "get_vector_store", new=AsyncMock())
     mocker.patch.object(
         scanner_module,
         "_scroll_doc_ids",
@@ -53,7 +53,7 @@ def _patch_incremental(mocker, *, indexed_ids, existing_metadata, interval=1):
         "query_document_metadata",
         new=AsyncMock(return_value=existing_metadata),
     )
-    mocker.patch.object(scanner_module, "write_placeholder_point", new=AsyncMock())
+    mocker.patch.object(scanner_module, "write_placeholder_points", new=AsyncMock())
     mocker.patch.object(scanner_module, "record_vector_sync_scan")
     mocker.patch.object(
         scanner_module,
@@ -79,7 +79,7 @@ async def test_initial_sync_enumerates_accounts_mailboxes_messages(mocker):
         return_value=[{"databaseId": 10}, {"databaseId": 11}]
     )
 
-    async def list_messages(mailbox_id, *, limit, search_filter, view):
+    async def list_messages(mailbox_id, *, limit, search_filter, view, lock_wait):
         if mailbox_id == 10:
             return [
                 {"databaseId": 100, "dateInt": 1700000000},
@@ -90,7 +90,7 @@ async def test_initial_sync_enumerates_accounts_mailboxes_messages(mocker):
     nc_client.mail.list_messages = AsyncMock(side_effect=list_messages)
 
     placeholder = mocker.patch.object(
-        scanner_module, "write_placeholder_point", new=AsyncMock()
+        scanner_module, "write_placeholder_points", new=AsyncMock()
     )
     mocker.patch.object(scanner_module, "record_vector_sync_scan")
 
@@ -112,8 +112,9 @@ async def test_initial_sync_enumerates_accounts_mailboxes_messages(mocker):
     t100 = next(t for t in stream.tasks if t.doc_id == "100")
     assert t100.modified_at == 1700000000
     assert t100.metadata == {"account_id": 1, "mailbox_id": 10}
-    # A placeholder is written per message before queueing.
-    assert placeholder.await_count == 3
+    # One placeholder per message, written as one group before queueing.
+    assert placeholder.await_count == 1
+    assert [p.doc_id for p in placeholder.await_args.args[0]] == ["100", "101", "200"]
     # The shared index window is used: per-mailbox cap, no filter, and the
     # singleton view (threaded would hide every reply — see list_index_window).
     nc_client.mail.list_messages.assert_any_await(
@@ -121,6 +122,7 @@ async def test_initial_sync_enumerates_accounts_mailboxes_messages(mocker):
         limit=scanner_module.MAIL_SCAN_MAX_PER_MAILBOX,
         search_filter=None,
         view="singleton",
+        lock_wait=0,
     )
 
 
@@ -132,13 +134,13 @@ async def test_initial_sync_skips_mailbox_on_list_error(mocker):
         return_value=[{"databaseId": 10}, {"databaseId": 11}]
     )
 
-    async def list_messages(mailbox_id, *, limit, search_filter, view):
+    async def list_messages(mailbox_id, *, limit, search_filter, view, lock_wait):
         if mailbox_id == 10:
             raise RuntimeError("imap hiccup")
         return [{"databaseId": 200, "dateInt": 1700000002}]
 
     nc_client.mail.list_messages = AsyncMock(side_effect=list_messages)
-    mocker.patch.object(scanner_module, "write_placeholder_point", new=AsyncMock())
+    mocker.patch.object(scanner_module, "write_placeholder_points", new=AsyncMock())
     mocker.patch.object(scanner_module, "record_vector_sync_scan")
 
     stream = _CollectingStream()
@@ -157,7 +159,7 @@ async def test_initial_sync_skips_mailbox_on_list_error(mocker):
 async def test_no_accounts_queues_nothing(mocker):
     nc_client = MagicMock()
     nc_client.mail.list_accounts = AsyncMock(return_value=[])
-    mocker.patch.object(scanner_module, "write_placeholder_point", new=AsyncMock())
+    mocker.patch.object(scanner_module, "write_placeholder_points", new=AsyncMock())
     mocker.patch.object(scanner_module, "record_vector_sync_scan")
 
     stream = _CollectingStream()
@@ -404,6 +406,7 @@ async def test_filtered_scan_uses_the_resolved_tag_filter(mocker):
         limit=scanner_module.MAIL_SCAN_MAX_PER_MAILBOX,
         search_filter="tags:7",
         view="singleton",
+        lock_wait=0,
     )
 
 

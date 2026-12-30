@@ -25,7 +25,9 @@ import io
 import json
 import smtplib
 import subprocess
+import urllib.request
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -54,12 +56,46 @@ def _tool_payload(result) -> dict:
     return json.loads(result.content[0].text)
 
 
+GREENMAIL_READINESS_URL = "http://localhost:8085/api/service/readiness"
+
+
+def _greenmail_is_up(url: str = GREENMAIL_READINESS_URL) -> bool:
+    """Whether GreenMail's readiness URL answers (the script's own check)."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return 200 <= response.status < 300
+    except (OSError, ValueError):
+        return False
+
+
+def _check_provisioning(
+    proc: subprocess.CompletedProcess, greenmail_up: Callable[[], bool]
+) -> None:
+    """Fail on a provisioning error while GreenMail is up; skip only when it is down.
+
+    A skip here used to hide every GreenMail test in single-user CI (Deck card
+    #2716), where the workflow has already provisioned the account and this is
+    the script's second run. So once GreenMail answers, a failed run is a real
+    failure, reported with the script's output.
+    """
+    if proc.returncode == 0:
+        return
+    output = f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+    if greenmail_up():
+        pytest.fail(
+            "GreenMail is up but provision-greenmail-account.sh failed "
+            f"(rc={proc.returncode}):\n{output}"
+        )
+    pytest.skip(f"GreenMail is not reachable (mail profile not running?):\n{output}")
+
+
 @pytest.fixture(scope="module")
 def provisioned_mail_account() -> str:
     """Ensure a GreenMail-backed mail account exists for `admin`.
 
-    Skips the whole module if provisioning fails (e.g. the `mail`/`single-user`
-    profiles aren't running), so the suite is a no-op outside the mail CI lane.
+    Skips the whole module only when GreenMail is unreachable (lanes and dev
+    machines without the `mail` profile); fails when provisioning fails while
+    GreenMail is up.
     """
     if not _PROVISION_SCRIPT.exists():
         pytest.skip("provision-greenmail-account.sh missing")
@@ -69,11 +105,7 @@ def provisioned_mail_account() -> str:
         capture_output=True,
         text=True,
     )
-    if proc.returncode != 0:
-        pytest.skip(
-            "GreenMail mail account provisioning failed (mail/single-user "
-            f"profiles up?):\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
-        )
+    _check_provisioning(proc, _greenmail_is_up)
     return ADMIN_EMAIL
 
 
@@ -507,6 +539,81 @@ async def test_save_draft_lands_in_drafts_and_delivers_nothing(
         imap.logout()
 
 
+async def test_save_draft_attaches_a_nextcloud_file(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """A file named by path ends up as a MIME attachment of the IMAP draft.
+
+    Drafts and the outbox take the same ``attachments`` payload, and the
+    outbox send cannot pass against GreenMail (see test_send_message_via_outbox),
+    so the draft is where the ``cloud`` attachment type is proven end to end.
+    """
+    token = uuid.uuid4().hex[:8]
+    path = f"/mail-attachment-{token}.pdf"
+    await nc_client.webdav.write_file(path, _minimal_pdf_bytes(), "application/pdf")
+    try:
+        account_id = await _first_account_id(nc_mcp_client)
+        saved = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_save_draft",
+                {
+                    "account_id": account_id,
+                    "to": [{"email": f"attach-{token}@example.org"}],
+                    "subject": f"Attachment probe {token}",
+                    "body": "see attached",
+                    "attachments": [path],
+                },
+            )
+        )
+        assert f"mail-attachment-{token}.pdf" in saved["message"]
+
+        accounts = await nc_client.mail.list_accounts()
+        account = next(a for a in accounts if a["id"] == account_id)
+        mailboxes = await nc_client.mail.get_mailboxes(account_id)
+        drafts_name = next(
+            m["name"]
+            for m in mailboxes
+            if m["databaseId"] == account.get("draftsMailboxId")
+        )
+        imap = imaplib.IMAP4("localhost", 3143)
+        try:
+            imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+            imap.select(drafts_name, readonly=True)
+            _, found = imap.search(None, "SUBJECT", token)
+            ids = found[0].split()
+            assert len(ids) == 1, f"expected one draft with {token} in {drafts_name}"
+            _, structure = imap.fetch(ids[0], "(BODYSTRUCTURE)")
+            assert f"mail-attachment-{token}.pdf".encode() in structure[0], (
+                f"attachment missing from the draft: {structure}"
+            )
+        finally:
+            imap.logout()
+    finally:
+        await nc_client.webdav.delete_resource(path)
+
+
+async def test_save_draft_refuses_a_missing_attachment(
+    nc_mcp_client, provisioned_mail_account
+):
+    """Mail would drop the unknown path and save anyway; the tool must not."""
+    account_id = await _first_account_id(nc_mcp_client)
+    arguments = {
+        "account_id": account_id,
+        "to": [{"email": "nobody@example.org"}],
+        "subject": "should not be saved",
+        "body": "x",
+        "attachments": [f"/no-such-file-{uuid.uuid4().hex}.pdf"],
+    }
+    # The tool raises MCPError; NextcloudMCPServer.call_tool maps it to an
+    # is_error result (see observability/metrics.py), not a JSON-RPC error.
+    result = await nc_mcp_client.call_tool("nc_mail_save_draft", arguments)
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "Nothing was sent" in text
+    assert "File not found" in text
+
+
 async def test_list_messages_fetches_a_new_draft_before_listing(
     nc_mcp_client, nc_client, provisioned_mail_account
 ):
@@ -553,6 +660,59 @@ async def test_list_messages_fetches_a_new_draft_before_listing(
     assert data["sync_status"] == "synced", data.get("notice")
     subjects = [m["subject"] for m in data["results"]]
     assert subject in subjects, f"new draft missing from {subjects}"
+
+
+def _set_sync_lock(mailbox_id: int, value: str) -> None:
+    """Set a mailbox's sync lock (a Unix time, as SQL) as another sync would."""
+    subprocess.run(
+        ["docker", "compose", "exec", "-T", "db"]
+        + ["mariadb", "-u", "root", "-ppassword", "nextcloud", "-e"]
+        + [
+            f"UPDATE oc_mail_mailboxes SET sync_new_lock = {value} "
+            f"WHERE id = {mailbox_id}"
+        ],
+        cwd=str(_REPO_ROOT),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+async def test_list_messages_waits_for_another_sync_of_the_mailbox(
+    nc_mcp_client, provisioned_mail_account
+):
+    """Mail answers 409 while a sync holds the mailbox. The tool waits for it,
+    and names the reason when the mailbox stays locked."""
+    account_id = await _first_account_id(nc_mcp_client)
+    mailboxes = _tool_payload(
+        await nc_mcp_client.call_tool(
+            "nc_mail_list_mailboxes", {"account_id": account_id}
+        )
+    )["results"]
+    inbox = next(m for m in mailboxes if m["name"].upper() == "INBOX")
+    inbox_id = inbox["databaseId"]
+
+    try:
+        _set_sync_lock(inbox_id, "UNIX_TIMESTAMP()")
+        locked = await nc_mcp_client.call_tool(
+            "nc_mail_list_messages", {"mailbox_id": inbox_id}
+        )
+        assert locked.is_error
+        assert "Another sync of mailbox" in locked.content[0].text
+
+        # Mail ignores a lock older than 300 seconds, so this one is released
+        # about 8 seconds from now.
+        _set_sync_lock(inbox_id, "UNIX_TIMESTAMP() - 292")
+        data = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_list_messages",
+                {"mailbox_id": inbox_id, "force_sync": True},
+            )
+        )
+        assert data["sync_status"] in ("synced", "initial_sync"), data.get("notice")
+    finally:
+        _set_sync_lock(inbox_id, "NULL")
 
 
 async def test_save_draft_follows_editor_mode_and_appends_signature(
@@ -761,38 +921,62 @@ async def test_get_message_source_returns_headers(
     assert f"Subject: {subject}" in data["source"]
 
 
-async def test_delete_message_removes_it_from_the_inbox(
-    nc_mcp_client, provisioned_mail_account
-):
-    """Delete moves the message out of INBOX (into the account's trash).
+async def _trash_mailbox(nc_client, account_id: int) -> tuple[int, str]:
+    """The account's trash mailbox as ``(database id, IMAP name)``."""
+    accounts = await nc_client.mail.list_accounts()
+    account = next(a for a in accounts if a["id"] == account_id)
+    trash_id = account.get("trashMailboxId")
+    assert trash_id is not None, f"account has no trash mailbox: {account}"
+    mailboxes = await nc_client.mail.get_mailboxes(account_id)
+    return trash_id, next(m["name"] for m in mailboxes if m["databaseId"] == trash_id)
 
-    Requires the account to have a trash mailbox — without one the Mail app
-    rejects the call outright, which is why provision-greenmail-account.sh
-    creates Trash rather than relying on GreenMail's INBOX-only default.
-    """
-    subject = "Delete probe"
+
+def _imap_subject_count(mailbox: str, token: str) -> int:
+    """Count undeleted messages whose subject holds ``token``, straight over IMAP."""
+    imap = imaplib.IMAP4("localhost", 3143)
+    try:
+        imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+        typ, _ = imap.select(mailbox, readonly=True)
+        assert typ == "OK", f"IMAP SELECT {mailbox} failed"
+        _, found = imap.search(None, "UNDELETED", "SUBJECT", token)
+        return len(found[0].split())
+    finally:
+        imap.logout()
+
+
+async def _trash_seeded_message(nc_mcp_client, nc_client, prefix: str):
+    """Seed a message, delete it once, and return what the tests check against."""
+    token = uuid.uuid4().hex[:8]
+    subject = f"{prefix} {token}"
     message_id = await _seeded_message_id(nc_mcp_client, subject)
+    account_id = await _first_account_id(nc_mcp_client)
+    trash_id, trash_name = await _trash_mailbox(nc_client, account_id)
 
-    _tool_payload(
+    deleted = _tool_payload(
         await nc_mcp_client.call_tool(
             "nc_mail_delete_message", {"message_id": message_id}
         )
     )
-
-    account_id = await _first_account_id(nc_mcp_client)
+    assert "Trash" in deleted["message"]
     _sync_mail_account(account_id)
-    mailboxes = _tool_payload(
-        await nc_mcp_client.call_tool(
-            "nc_mail_list_mailboxes", {"account_id": account_id}
-        )
-    )["results"]
-    inbox = next(m for m in mailboxes if m["name"].upper() == "INBOX")
-    remaining = _tool_payload(
-        await nc_mcp_client.call_tool(
-            "nc_mail_list_messages", {"mailbox_id": inbox["databaseId"], "limit": 20}
-        )
-    )["results"]
-    assert message_id not in [m["databaseId"] for m in remaining]
+    assert _imap_subject_count(trash_name, token) == 1
+    assert _imap_subject_count("INBOX", token) == 0
+    return message_id, account_id, trash_id, trash_name, token
+
+
+async def test_delete_message_moves_it_to_trash_and_retry_never_expunges(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """Delete trashes the message; a retry with the same id never expunges it.
+
+    Mail 5.x re-caches the trashed message under a new id, so the retry fails
+    at the location lookup. Mail 6.x keeps the id, so the retry finds the
+    message in Trash and is refused without ``permanent``. Either way IMAP
+    still has it in Trash.
+    """
+    message_id, account_id, _, trash_name, token = await _trash_seeded_message(
+        nc_mcp_client, nc_client, "Delete probe"
+    )
 
 
 async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_account):

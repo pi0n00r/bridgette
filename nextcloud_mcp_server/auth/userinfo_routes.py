@@ -53,8 +53,8 @@ async def _get_processing_status(request: Request) -> dict[str, Any] | None:
         Dictionary with processing status, or None if vector sync is disabled
         or components are unavailable:
         {
-            "indexed_documents": int,  # Distinct documents in Qdrant
-            "indexed_chunks": int,  # Total chunks/points in Qdrant
+            "indexed_documents": int,  # Distinct documents in the configured store
+            "indexed_chunks": int,  # Total text chunks in the configured store
             "pending_count": int,  # Number of documents in queue
             "status": str,  # "syncing" or "idle"
         }
@@ -85,20 +85,18 @@ async def _get_processing_status(request: Request) -> dict[str, Any] | None:
         indexed_documents = 0
         indexed_chunks = 0
         try:
-            from nextcloud_mcp_server.vector.metrics_publisher import (  # noqa: PLC0415
+            from nextcloud_mcp_server.vector.status_counts import (  # noqa: PLC0415
                 count_indexed,
             )
-            from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
-                get_qdrant_client,
+            from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+                get_vector_store,
             )
 
-            qdrant_client = await get_qdrant_client()
-            indexed_documents, indexed_chunks = await count_indexed(
-                qdrant_client, settings.get_collection_name()
-            )
+            store = await get_vector_store()
+            indexed_documents, indexed_chunks = await count_indexed(store)
 
         except Exception as e:
-            logger.warning("Failed to query Qdrant for indexed counts: %s", e)
+            logger.warning("Failed to query vector store for indexed counts: %s", e)
             # Continue with zeroed counts
 
         # Determine status
