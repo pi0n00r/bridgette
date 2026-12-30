@@ -415,7 +415,9 @@ def table_location(table_uri: str, collection: str) -> str:
     if lance_options.is_s3(table_uri):
         return f"{table_uri.strip().rstrip('/')}/{collection}.lance"
     base = table_uri.removeprefix("file://")
-    return str(Path(base) / f"{collection}.lance")
+    # Resolve once so Lance's manifest paths and the commit-store location
+    # name the same folder even when LANCE_TABLE_URI is relative.
+    return str(Path(base).absolute() / f"{collection}.lance")
 
 
 class LanceVectorStore:

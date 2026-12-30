@@ -564,6 +564,30 @@ def test_a_location_with_a_manifest_is_never_retired(db, folder):
     assert rows[0][0] is None
 
 
+@pytest.mark.unit
+def test_relative_table_uri_keeps_manifest_registry_on_second_start(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    folder = Path("relative-tables")
+    folder.mkdir()
+    db = _sqlite_db(tmp_path)
+    first = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(first.upsert_chunks([_chunk(1)]))
+    assert _ns(db, folder).manifests_exist(first.table_id)
+
+    second = _ready(_store(folder, _ns(db, folder)))
+    assert second.table_id == first.table_id
+    assert asyncio.run(second.count()) == 1
+    assert (
+        db.rows(
+            f"SELECT retired_at FROM {cs.TABLES} WHERE table_id = %s",
+            (first.table_id,),
+        )[0][0]
+        is None
+    )
+
+
 # --- batch_delete_table_versions and the migration (AC-27) ----------------------
 
 
