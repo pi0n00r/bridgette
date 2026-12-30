@@ -362,6 +362,35 @@ async def test_exact_search_phrase_and_file_path(store):
     assert _chunk_ids(await store.search_exact("plan garden", request)) == {1, 2}
 
 
+async def test_exact_search_pages_every_match_when_scores_vary(store):
+    rows = [
+        ChunkRecord(
+            id=100 + i,
+            payload={
+                "doc_id": str(100 + i),
+                "user_id": "pagination",
+                "acl_principals": [],
+                "excerpt": "needle " * (i + 1),
+                "file_path": f"/Docs/item-{i}.md",
+                "chunk_index": 0,
+            },
+            dense=(1.0, 0.0, 0.0, 0.0),
+        )
+        for i in range(20)
+    ]
+    await store.upsert_chunks(rows)
+    request = SearchRequest(filter=Eq("user_id", "pagination"), limit=3)
+    seen = []
+    cursor = None
+    while True:
+        page = await store.search_exact("needle", request, cursor)
+        seen.extend(chunk.id for chunk in page.chunks)
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+    assert seen == list(range(100, 120))
+
+
 async def test_exact_search_pages_with_a_cursor_in_id_order(store):
     # "party" or "plan" matches chunks 1 and 2 (doc 1); "notes" chunk 5 and
     # every /Notes/ path: 1, 2, 5. Page through them one chunk at a time.
@@ -432,11 +461,11 @@ async def test_store_metadata_is_not_a_chunk(store):
 
 
 async def test_delete_document_is_gone_on_next_search(store):
-    await store.delete_documents(["1"])
+    await store.delete_documents([1])
     request = SearchRequest(filter=TEXT_ONLY, limit=10)
     result = await store.search_dense((1.0, 0.0, 0.0, 0.0), request)
     assert {h.payload["doc_id"] for h in result.hits} == {"2", "3"}
-    await store.delete_where(Eq("doc_id", "3"))
+    await store.delete_where(Eq("doc_id", 3))
     assert await store.count(Eq("doc_id", "3")) == 0
 
 

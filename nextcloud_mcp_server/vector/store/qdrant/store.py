@@ -94,12 +94,14 @@ def _condition(node: Filter) -> models.Condition:
         case Eq(field=key, value=value):
             return models.FieldCondition(
                 key=key,
-                match=models.MatchValue(value=value),  # type: ignore[arg-type]
+                match=models.MatchValue(value=str(value) if key == DOC_ID else value),  # type: ignore[arg-type]
             )
         case AnyOf(field=key, values=values):
             return models.FieldCondition(
                 key=key,
-                match=models.MatchAny(any=list(values)),  # type: ignore[arg-type]
+                match=models.MatchAny(
+                    any=[str(v) for v in values] if key == DOC_ID else list(values)
+                ),  # type: ignore[arg-type]
             )
         case Range():
             return models.FieldCondition(key=node.field, range=_range(node))
@@ -288,7 +290,9 @@ class QdrantVectorStore:
 
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
-            await self.delete_where(AnyOf(DOC_ID, tuple(doc_ids)))
+            await self.delete_where(
+                AnyOf(DOC_ID, tuple(str(doc_id) for doc_id in doc_ids))
+            )
 
     async def delete_where(self, filter: Filter) -> None:
         await self.client.delete(
