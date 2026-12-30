@@ -159,7 +159,9 @@ async def test_opened_lance_store_on_local_folder_reads_ok(
 
 async def test_unreachable_qdrant_reports_the_class_name_only(configure, monkeypatch):
     configure(VECTOR_BACKEND="qdrant", QDRANT_URL="http://127.0.0.1:9")
-    unreachable = AsyncQdrantClient(url="http://127.0.0.1:9", timeout=2)
+    unreachable = AsyncQdrantClient(
+        url="http://127.0.0.1:9", timeout=2, check_compatibility=False
+    )
     monkeypatch.setattr(qdrant_client_mod, "_qdrant_client", unreachable)
 
     body = (await _get()).json()

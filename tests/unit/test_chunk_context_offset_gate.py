@@ -20,7 +20,11 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def mock_nc_client() -> MagicMock:
-    return MagicMock()
+    client = MagicMock()
+    # These lookup-gate tests assume a currently accessible file. Access
+    # denial is covered separately; the file gate now runs on every lookup.
+    client.webdav.file_accessible_by_id = AsyncMock(return_value=True)
+    return client
 
 
 class TestOffsetFallbackGate:

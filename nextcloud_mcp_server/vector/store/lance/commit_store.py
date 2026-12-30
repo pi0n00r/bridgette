@@ -21,6 +21,7 @@ import shutil
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -107,6 +108,26 @@ class _Pool:
         self._connect = connect
         self._idle: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=size)
         self.paramstyle = paramstyle
+        # A namespace can be short-lived in tests and reloads. Close idle
+        # connections when its pool is collected instead of leaving SQLite
+        # (and Postgres) connections for their finalizers to warn about.
+        self._finalizer = weakref.finalize(self, self._close_idle, self._idle)
+
+    @staticmethod
+    def _close_idle(idle: queue.LifoQueue[Any]) -> None:
+        while True:
+            try:
+                conn = idle.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 -- best-effort finalizer
+                pass
+
+    def close(self) -> None:
+        """Release idle connections when the namespace is no longer in use."""
+        self._finalizer()
 
     @contextmanager
     def transaction(self) -> Generator[Any]:

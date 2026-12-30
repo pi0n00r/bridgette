@@ -9,6 +9,7 @@ import random
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from types import SimpleNamespace
 from typing import Any
 
@@ -159,20 +160,18 @@ def test_migration_upgrades_and_downgrades_on_sqlite(tmp_path):
     path = tmp_path / "m.db"
     url = f"sqlite+aiosqlite:///{path}"
     upgrade_database(url, "head")
-    names = {
-        r[0]
-        for r in sqlite3.connect(path).execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-    }
+    with closing(sqlite3.connect(path)) as conn:
+        names = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
     assert {m.CLAIMS, m.RUNS} <= names
     downgrade_database(url, "017")
-    names = {
-        r[0]
-        for r in sqlite3.connect(path).execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-    }
+    with closing(sqlite3.connect(path)) as conn:
+        names = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
     assert not {m.CLAIMS, m.RUNS} & names
 
 

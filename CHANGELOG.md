@@ -18,6 +18,7 @@ The v3 public contract changes and migration guide still apply.
 - Reconcile buffered document readers and finish Qdrant index creation before
   the client is published.
 - Correct mail attachment paths and indexed document ID filtering.
+- Close idle Lance commit-store connections when their pool is retired.
 
 Package publication, deployment, and LKG designation are separate gates.
 
