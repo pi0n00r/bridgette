@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
@@ -24,7 +25,7 @@ _TABLES = {"refresh_grants", "refresh_grant_tokens", "refresh_grant_policy"}
 
 
 def _tables(db_path) -> set[str]:
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         ).fetchall()
@@ -45,7 +46,7 @@ def test_unbound_tokens_are_accepted_for_30_days_from_the_upgrade(tmp_path):
 
     upgrade_database(f"sqlite+aiosqlite:///{db_path}", "head")
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         rows = conn.execute(
             "SELECT unbound_accepted_until FROM refresh_grant_policy"
         ).fetchall()
@@ -61,7 +62,7 @@ def test_upgrade_from_014_keeps_stored_tokens(tmp_path):
     db_url = f"sqlite+aiosqlite:///{db_path}"
     upgrade_database(db_url, "014")
     assert not _TABLES & _tables(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             "INSERT INTO refresh_tokens "
             "(user_id, encrypted_token, created_at, updated_at) "
@@ -72,7 +73,7 @@ def test_upgrade_from_014_keeps_stored_tokens(tmp_path):
 
     assert get_current_revision(db_url) == "016"
     assert _TABLES <= _tables(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         assert conn.execute("SELECT user_id FROM refresh_tokens").fetchall() == [
             ("alice",)
         ]
