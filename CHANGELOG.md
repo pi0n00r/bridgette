@@ -6,6 +6,8 @@ This packaging correction restores the canonical nextcloud-mcp-server/
 root in the source archive. The application and nextcloud-client baseline
 remains 0.212.0, and the selected v1.12.28 fixes are unchanged. The
 v1.12.29 assets remain immutable historical evidence.
+The calendar integration fixture now computes a future recurrence end date,
+so the release test remains valid after 2026-12-31.
 
 ## Bridgette v1.12.29 (2026-12-30)
 
