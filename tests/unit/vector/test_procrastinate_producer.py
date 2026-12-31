@@ -3,6 +3,7 @@
 Uses procrastinate's in-memory connector so no live Postgres is required.
 """
 
+import warnings
 from dataclasses import asdict
 from types import SimpleNamespace
 from typing import cast
@@ -538,7 +539,13 @@ async def test_a_prepare_deferral_leaves_doing_and_the_backstop_still_reclaims(a
         )
         assert decision is not None
         await manager.retry_job(deferred, retry_at=decision.retry_at)
-        by_started = await manager.get_stalled_jobs(nb_seconds=0)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="The `nb_seconds` parameter is deprecated.*",
+                category=DeprecationWarning,
+            )
+            by_started = await manager.get_stalled_jobs(nb_seconds=0)
 
     ids = {job.id for job in by_started}
     assert deferred.id not in ids
