@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## Bridgette v3.1.0 (2026-12-31)
+
+Merge upstream application and nextcloud-client 0.313.0 into the standalone
+Multi-user and Personal line. The merge includes the 109 upstream commits
+after the 0.300.1 common parent: optional Lance upkeep and search improvements,
+client-address authentication limits, Deck linkable-row types, and a monitored
+Nextcloud brute-force allowlist state. Bridgette's bounded Personal live
+discovery, public OAuth/resource/mail/search contracts, dual-stack listener,
+and manual product publication gates remain in place. Lance remains opt-in.
+
 ## v0.313.0 (2026-12-31)
 
 Bridgette 3.x now includes the upstream 0.301.0 through 0.313.0 source
