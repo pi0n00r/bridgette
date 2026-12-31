@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## Bridgette v3.2.0 (2026-12-31)
+
+Merge upstream application and nextcloud-client 0.314.0 into the maintained
+standalone 3.x line. Optional Lance indexing now uses one shared fit rule for
+preload and watcher work, prioritizing the vector index. Lance remains opt-in;
+Bridgette Personal discovery and public client contracts remain in place.
+
+## v0.314.0 (2026-12-31)
+
+- Optional Lance indexing uses one greedy fit rule for preload and watcher
+  work, prioritizing the vector index (upstream #2354).
+
 ## Bridgette v3.1.0 (2026-12-31)
 
 Merge upstream application and nextcloud-client 0.313.0 into the standalone
