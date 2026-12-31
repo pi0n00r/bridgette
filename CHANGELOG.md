@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## Bridgette v3.0.3 (2026-12-31)
+
+Personal Edition live operation search now matches words in any order, pages
+stable results using `offset` and `next_offset`, and caps schema-bearing
+search responses at 2 MiB. Rello's current inspiration revision remains
+`bc2c042ca6819b027437043e16eef8ccf69562b8`; this is a fork-local
+bounded discovery improvement, not an upstream import. The application and
+nextcloud-client baseline remains `0.300.1`. The 1.12.x line predates the
+Personal edition bridge and receives no dynamic-search backport.
+
 ## Bridgette v3.0.2 (2026-12-31)
 
 This packaging correction restores the canonical nextcloud-mcp-server/
