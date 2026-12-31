@@ -1,5 +1,13 @@
 # Changelog - MCP Server
 
+## Bridgette v1.12.31 (2026-12-31)
+
+Backport upstream's client-address authentication limits to the maintained
+0.212.0 application and nextcloud-client baseline. Failed password checks
+are bounded per client and username, then across usernames, including
+multi-user BasicAuth mode. Lance and the upstream 0.313.0 feature merge are
+not included.
+
 ## Bridgette v1.12.30 (2026-12-31)
 
 This packaging correction restores the canonical nextcloud-mcp-server/
