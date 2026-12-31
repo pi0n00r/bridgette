@@ -140,6 +140,7 @@ async def test_mcp_create_event_writes_previously_ignored_fields(
 
     try:
         tomorrow = datetime.now() + timedelta(days=1)
+        recurrence_end = tomorrow + timedelta(days=42)
         create_result = await nc_mcp_client.call_tool(
             "nc_calendar_create_event",
             {
@@ -148,7 +149,7 @@ async def test_mcp_create_event_writes_previously_ignored_fields(
                 "start_datetime": tomorrow.strftime("%Y-%m-%dT14:00:00"),
                 "end_datetime": tomorrow.strftime("%Y-%m-%dT15:00:00"),
                 "recurrence_rule": "FREQ=WEEKLY;BYDAY=TU",
-                "recurrence_end_date": "2026-12-31",
+                "recurrence_end_date": recurrence_end.strftime("%Y-%m-%d"),
                 "color": "tomato",
                 "reminder_minutes": 15,
                 "reminder_email": True,
@@ -161,7 +162,7 @@ async def test_mcp_create_event_writes_previously_ignored_fields(
 
         event, _ = await nc_client.calendar.get_event(calendar_name, event_uid)
 
-        assert "UNTIL=20261231" in event.get("recurrence_rule", ""), (
+        assert f"UNTIL={recurrence_end:%Y%m%d}" in event.get("recurrence_rule", ""), (
             f"Expected UNTIL in rrule, got: {event.get('recurrence_rule')}"
         )
         assert event.get("color") == "tomato", (
