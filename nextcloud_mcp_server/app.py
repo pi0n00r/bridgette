@@ -68,7 +68,7 @@ from nextcloud_mcp_server.api import (
     revoke_user_access,
     update_user_scopes,
 )
-from nextcloud_mcp_server.api.passwords import _validate_nextcloud_credentials
+from nextcloud_mcp_server.api.passwords import validate_client_credentials
 from nextcloud_mcp_server.auth import (
     InsufficientScopeError,
     discover_all_scopes,
@@ -114,6 +114,7 @@ from nextcloud_mcp_server.auth.userinfo_routes import (
     user_info_html,
     vector_sync_status_fragment,
 )
+from nextcloud_mcp_server.capabilities import bruteforce_allowlist_loop
 from nextcloud_mcp_server.config import (
     Settings,
     get_document_processor_config,
@@ -163,7 +164,7 @@ from nextcloud_mcp_server.user_agent import service_httpx_client
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 # The vector/semantic-search stack (vector/, search/, document_processors/,
-# admin/payload_backfill, api/{visualization,vector_sync}, server/semantic)
+# admin/{payload_backfill,dead_letter_redrive}, api/{visualization,vector_sync}, server/semantic)
 # is NEVER imported at module level here. It pulls in optional heavy
 # dependencies (qdrant-client, fastembed, pymupdf, provider SDKs), and the core
 # server must start without them. Each use imports it inside the branch that is
@@ -522,6 +523,18 @@ def notify_user_provisioned() -> None:
     signal = _vector_sync_state.provision_signal
     if signal is not None:
         signal.ring()
+
+
+def _lance_io_buffer() -> None:
+    """The upkeep process's 256 MiB Lance I/O buffer default (ADR-047 §11)."""
+    settings = get_settings()
+    if settings.vector_backend != "lance":
+        return
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    maintenance.default_io_buffer_here(settings, worker=False)
 
 
 def _lance_maintenance() -> Any:
@@ -1279,10 +1292,9 @@ class BasicAuthMiddleware:
     The credentials are NOT stored persistently. A successful check is
     remembered for the cache TTL (``ValidatedCredentialCache``, 60 s), keyed
     by a hash of the header, so each request doesn't cost a Nextcloud
-    round-trip. Failures are not cached:
-    a negative cache only dedupes an identical bad header, not varied guesses,
-    and before this check every bad tool call already reached Nextcloud, whose
-    brute-force protection remains the throttle.
+    round-trip. Failures are not cached; ``validate_client_credentials`` limits
+    them per client address, because Nextcloud's own brute-force protection
+    would block this server for every user.
     """
 
     def __init__(self, app: ASGIApp):
@@ -1293,13 +1305,14 @@ class BasicAuthMiddleware:
         self._cache = ValidatedCredentialCache()
 
     async def _verify(
-        self, auth_header: bytes, username: str, password: str
+        self, request: Request, auth_header: bytes, username: str, password: str
     ) -> JSONResponse | None:
         """Return ``None`` if the credential is valid, else the error response."""
         if self._cache.is_fresh(auth_header):
             return None
 
-        _, error = await _validate_nextcloud_credentials(
+        _, error = await validate_client_credentials(
+            request,
             get_settings().nextcloud_host or "",
             username,
             password,
@@ -1332,7 +1345,9 @@ class BasicAuthMiddleware:
                         status_code=401,
                     )
                 else:
-                    error = await self._verify(auth_header, username, password)
+                    error = await self._verify(
+                        Request(scope), auth_header, username, password
+                    )
 
                 if error is not None:
                     error.headers["WWW-Authenticate"] = 'Basic realm="nextcloud"'
@@ -3325,6 +3340,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
     @asynccontextmanager
     async def starlette_lifespan(app: Starlette):
+        _lance_io_buffer()  # before the lifespan opens a Lance table
         # Set OAuth context for OAuth login routes (ADR-004)
         if oauth_enabled:
             if oidc_setup is not None and oidc_setup.ready:
@@ -3463,6 +3479,16 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                     _deferred_oidc_setup, tg, oidc_setup, oidc_attempt
                 )
             _vector_sync_state.eviction_task_group = tg
+            bruteforce_scope: anyio.CancelScope | None = None
+            if settings.nextcloud_host and (
+                oauth_enabled or settings.enable_multi_user_basic_auth
+            ):
+                # An endless loop: keep its scope so shutdown can stop it.
+                bruteforce_scope = await tg.start(
+                    bruteforce_allowlist_loop,
+                    settings.nextcloud_host,
+                    settings.nextcloud_bruteforce_check_interval,
+                )
             async with (
                 _lance_maintenance(),
                 _mcp_session_with_login_flow(app),
@@ -3487,6 +3513,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             # waits for the sync tasks to drain via shutdown_event (set in
             # teardown) rather than force-cancelling them mid-work.
             readiness_scope.cancel()
+            if bruteforce_scope is not None:
+                bruteforce_scope.cancel()
 
     # Health check endpoints for Kubernetes probes
     def health_live(request):
@@ -3629,6 +3657,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
     routes.extend(vector_store_status_routes(settings))
 
+    # Clear failed documents for the control plane (Deck #2826): only with
+    # vector sync and VECTOR_STORE_FAILURES_TOKEN set; its own bearer.
+    from nextcloud_mcp_server.api.vector_store_failures import (  # noqa: PLC0415
+        vector_store_failures_routes,
+    )
+
+    routes.extend(vector_store_failures_routes(settings))
+
     # Add management API endpoints for Nextcloud PHP app
     # Tier 1: Public endpoints (no auth required)
     # These let Astrolabe show basic server status even in single-user BasicAuth mode
@@ -3658,6 +3694,18 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 _lazy_endpoint(
                     "nextcloud_mcp_server.admin.payload_backfill",
                     "handle_payload_backfill",
+                ),
+                methods=["POST"],
+            )
+        )
+        # Admin: operator re-drive of terminal dead-letter markers (Deck card
+        # #523). Same `admin`-scope gate, enforced inside the handler.
+        routes.append(
+            Route(
+                "/api/v1/admin/dead-letters/redrive",
+                _lazy_endpoint(
+                    "nextcloud_mcp_server.admin.dead_letter_redrive",
+                    "handle_dead_letter_redrive",
                 ),
                 methods=["POST"],
             )

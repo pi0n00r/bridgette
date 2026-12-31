@@ -26,6 +26,9 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
+from nextcloud_mcp_server.observability.metrics import (
+    vector_placeholder_writes_total,
+)
 from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.store import (
@@ -39,6 +42,7 @@ from nextcloud_mcp_server.vector.store import (
     all_of,
 )
 from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.spans import delete_purpose
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
@@ -149,7 +153,12 @@ async def write_placeholder_points(placeholders: Sequence[Placeholder]) -> None:
                 _placeholder_record(p, dimension, queued_at) for p in placeholders
             )
         }
-        await store.upsert_chunks(list(records.values()))
+        try:
+            await store.upsert_chunks(list(records.values()))
+        finally:
+            vector_placeholder_writes_total.labels(
+                store=getattr(store, "name", type(store).__name__)
+            ).inc()
         logger.debug("Wrote %d placeholders", len(records))
     except Exception as e:
         logger.error("Failed to write %d placeholders: %s", len(placeholders), e)
@@ -347,7 +356,8 @@ async def delete_placeholder_point(
         store = await get_vector_store()
 
         # Delete by filter (in case there are multiple chunks from old indexing)
-        await store.delete_where(_placeholder_selection(doc_id, doc_type, user_id))
+        with delete_purpose("placeholder"):
+            await store.delete_where(_placeholder_selection(doc_id, doc_type, user_id))
 
         logger.debug("Deleted placeholder for %s_%s", doc_type, doc_id)
 

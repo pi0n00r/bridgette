@@ -10,12 +10,16 @@ write waits on: Lance rebases its index commit over the server's commits.
 from __future__ import annotations
 
 import logging
+import os
+
+from lance.commit import CommitConflictError
 
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.vector.store.lance.store import (
     LanceVectorStore,
     check_primary_key,
+    is_commit_conflict,
 )
 
 logger = logging.getLogger(__name__)
@@ -23,6 +27,27 @@ logger = logging.getLogger(__name__)
 TEXT = "text"
 VECTOR = "vector"
 VECTOR_ATTEMPTS = 3
+
+
+IO_BUFFER_ENV = "LANCE_DEFAULT_IO_BUFFER_SIZE"
+COMMAND_IO_BUFFER_BYTES = 256 * 1024 * 1024
+
+
+def default_io_buffer() -> None:
+    """Give this command's process a 256 MiB Lance I/O buffer, unless set.
+
+    Lance reads ``LANCE_DEFAULT_IO_BUFFER_SIZE`` once per process, at its
+    first read (a lazily initialised static), and its default of 2 GiB is
+    used by scans and compaction. So this must run before the command opens
+    the table; a later change has no effect in the same process. A value the
+    operator set is kept. The ``vector-store maintain`` and ``build-index``
+    commands call it, and so does the one process that runs the upkeep and
+    the in-process schedule (``maintenance.default_io_buffer_here``: the
+    worker with ``INGEST_QUEUE=postgres``, else the API server), where it
+    also applies to that process's searches. Other processes keep Lance's
+    default.
+    """
+    os.environ.setdefault(IO_BUFFER_ENV, str(COMMAND_IO_BUFFER_BYTES))
 
 
 class BuildError(RuntimeError):
@@ -35,14 +60,6 @@ def _lost_to_concurrent_change(attempts: int | None = None) -> BuildError:
         "The index build lost to a concurrent change of the table (for example "
         f"a compaction){tries}; run the command again"
     )
-
-
-def is_commit_conflict(exc: BaseException) -> bool:
-    """Lance's ``CommitConflictError``, or its retryable or incompatible
-    commit conflict (raised as an ``OSError`` naming the conflict)."""
-    if type(exc).__name__ == "CommitConflictError":
-        return True
-    return isinstance(exc, OSError) and "conflict" in str(exc).lower()
 
 
 def open_table(settings: Settings) -> LanceVectorStore:
@@ -136,7 +153,7 @@ def build_text(store: LanceVectorStore) -> list[str]:
     try:
         store._ensure_indexes(ds)  # retries CommitConflictError itself
     except Exception as exc:
-        if is_commit_conflict(exc):
+        if is_commit_conflict(exc) or isinstance(exc, CommitConflictError):
             raise _lost_to_concurrent_change() from exc
         raise
     logger.info(
@@ -154,6 +171,9 @@ def build_vector(store: LanceVectorStore, attempts: int = VECTOR_ATTEMPTS) -> No
         try:
             store.build_vector_index()
         except Exception as exc:
+            if isinstance(exc, CommitConflictError) and not exc.retryable:
+                # Lost to a concurrent change, and a repeat would lose again.
+                raise _lost_to_concurrent_change(attempt) from exc
             if not is_commit_conflict(exc):
                 raise
             logger.warning(
@@ -187,8 +207,11 @@ __all__ = [
     "TEXT",
     "VECTOR",
     "VECTOR_ATTEMPTS",
+    "COMMAND_IO_BUFFER_BYTES",
+    "IO_BUFFER_ENV",
     "BuildError",
     "build_text",
+    "default_io_buffer",
     "build_vector",
     "is_commit_conflict",
     "open_table",

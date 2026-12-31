@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from procrastinate import App, JobContext, testing
+from procrastinate.periodic import PeriodicDeferrer
 
 import nextcloud_mcp_server.vector.queue.procrastinate as pq
 from nextcloud_mcp_server.vector import payload_keys
@@ -468,6 +469,27 @@ class TestGetIngestJobCounts:
         assert by_queue["ingest-ocr"]["failed"] == 2
 
 
+async def test_scheduled_reclaim_runs_before_older_document_jobs(app):
+    """A long backlog must not starve the reclaim (Deck #2869)."""
+    async with app.open_async():
+        await pq.ProcrastinateTaskProducer(app).send(_task())
+        (reclaim,) = app.periodic_registry.periodic_tasks.values()
+        await PeriodicDeferrer(registry=app.periodic_registry).defer_jobs(
+            [(reclaim, 300)]
+        )
+        worker_id = await app.job_manager.register_worker()
+        queues = [pq.INGEST_QUEUE_FAST, pq.INGEST_QUEUE_MAINTENANCE]
+        fetched = [
+            await app.job_manager.fetch_job(queues=queues, worker_id=worker_id)
+            for _ in range(2)
+        ]
+
+    assert [job.queue for job in fetched] == [
+        pq.INGEST_QUEUE_MAINTENANCE,
+        pq.INGEST_QUEUE_FAST,
+    ]
+
+
 def test_build_app_for_url_disables_psycopg_prepared_statements():
     """The procrastinate connector MUST disable psycopg auto-prepared statements
     (``prepare_threshold=None``) so it is safe behind the pgbouncer transaction-mode
@@ -488,3 +510,36 @@ def test_get_procrastinate_app_disables_psycopg_prepared_statements(monkeypatch)
     monkeypatch.setattr(pq, "_app", None)  # don't leak a mock-backed singleton
     mock_conn.assert_called_once()
     assert mock_conn.call_args.kwargs["kwargs"] == {"prepare_threshold": None}
+
+
+async def test_a_prepare_deferral_leaves_doing_and_the_backstop_still_reclaims(app):
+    """A job deferred for a prepare slot is back in ``todo``, so the
+    time-in-``doing`` sweep cannot return it; a job left in ``doing`` past
+    the backstop is still returned (ADR-047 §8)."""
+    from nextcloud_mcp_server.vector import write_pacing  # noqa: PLC0415
+
+    async with app.open_async():
+        producer = pq.ProcrastinateTaskProducer(app)
+        await producer.send(_task(doc_id="1"))
+        await producer.send(_task(doc_id="2"))
+        worker_id = await app.job_manager.register_worker()
+        manager = app.job_manager
+        deferred = await manager.fetch_job(
+            queues=[pq.INGEST_QUEUE_FAST], worker_id=worker_id
+        )
+        stuck = await manager.fetch_job(
+            queues=[pq.INGEST_QUEUE_FAST], worker_id=worker_id
+        )
+        assert deferred is not None and stuck is not None
+        decision = pq.TieredEscalationStrategy(
+            max_transient_attempts=5
+        ).get_retry_decision(
+            exception=write_pacing.PrepareBusy(retry_in=40), job=deferred
+        )
+        assert decision is not None
+        await manager.retry_job(deferred, retry_at=decision.retry_at)
+        by_started = await manager.get_stalled_jobs(nb_seconds=0)
+
+    ids = {job.id for job in by_started}
+    assert deferred.id not in ids
+    assert stuck.id in ids

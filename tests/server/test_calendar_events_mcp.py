@@ -140,7 +140,8 @@ async def test_mcp_create_event_writes_previously_ignored_fields(
 
     try:
         tomorrow = datetime.now() + timedelta(days=1)
-        recurrence_end = tomorrow + timedelta(days=42)
+        # Relative: a series that ends before it starts is not stored.
+        recurrence_end = tomorrow + timedelta(days=90)
         create_result = await nc_mcp_client.call_tool(
             "nc_calendar_create_event",
             {

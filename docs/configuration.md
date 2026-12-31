@@ -417,6 +417,12 @@ The server exposes two Kubernetes probe endpoints:
 HEALTH_READY_REFRESH_INTERVAL=15
 ```
 
+```dotenv
+# Seconds between checks of Nextcloud's brute-force allowlist, multi-user modes only
+# (default: 900, minimum: 60). See "Nextcloud brute-force protection" below.
+NEXTCLOUD_BRUTEFORCE_CHECK_INTERVAL=900
+```
+
 The probe reports each dependency under `checks` (`ok` / `embedded` / `pending` / `error: ...`); a non-`ok` dependency no longer flips the overall `status` to `not_ready`.
 
 ---
@@ -665,18 +671,23 @@ search answers 422 `unsupported_by_store`).
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `LANCE_TABLE_URI` | — (required) | Where the tables live: a local path, a `file://` URI or an `s3://bucket/prefix` URI. Each collection is `<uri>/<collection>.lance`. Any other scheme stops startup. |
-| `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | When a search's filter allows at most this many rows, the store scans them exactly instead of using the vector index. Provisional: 1000 is to be measured on object storage. |
+| `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | Two roles. A table of at most this many live rows gets no vector index, so its searches always scan exactly. On an indexed table, a search whose filter allows at most this many rows (a narrow filter) probes every index partition when the vector index fits `LANCE_INDEX_CACHE_SIZE_BYTES`, and scans those rows exactly otherwise. A wider filter uses the index with `LANCE_NPROBES`. |
 | `LANCE_NPROBES` | `auto` | Minimum index partitions probed when the vector index is used. `auto` is ceil(partitions / 5) of the built index, at least 1 (7 for 32 partitions); the store reads the partition count from the index itself, so an index built elsewhere or with other settings is probed correctly. A positive integer sets it. Provisional, see *Index defaults*. |
 | `LANCE_SEARCH_CANDIDATES` | `40` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
 | `LANCE_WRITE_BATCH_MAX_ROWS` | `1000` | Chunks per `upsert_chunks` call when the processor writes a document. Each call is at least one commit, so a document of N chunks takes ceil(N / 1000) upsert commits. It also caps the rows of a batch the store's writer shares among calls that wait for a running commit. Must be a positive integer. |
+| `LANCE_WRITE_MAX_WAIT` | `10s` | Longest time an ingest worker's write may wait in the store's writer so that the writes of several documents share one commit (a duration such as `10s`, `1m`, or seconds). A batch of such writes commits as soon as `LANCE_WRITE_MIN_ROWS` rows are queued, its oldest write has waited this long, or every document the process is working on is already queued; a lone document commits at once. Writes from the scanner, the API server and the `vector-store` commands never wait. `0` turns waiting off. Negative or malformed values stop startup. |
+| `LANCE_WRITE_MIN_ROWS` | `500` | Queued rows that end the wait of `LANCE_WRITE_MAX_WAIT` at once. A positive integer, at most `LANCE_WRITE_BATCH_MAX_ROWS`. |
+| `LANCE_WRITE_QUEUE_MAX_ROWS` | `5000` | Rows the writer's queue may hold. An ingest write that would exceed it waits, before it is queued, until a commit frees room; a single larger write is admitted alone into an empty queue, and other writes are never held back. A queued row of a document with a 768-dimension dense vector, a 2,000-character excerpt and 150 sparse terms takes about 31 KB of memory (about 39 KB at 1024 dimensions, measured with `tracemalloc` on the built points), so the default holds about 150 to 200 MB. Documents held back still hold their built points, so the total is bounded by this limit plus the job concurrency times one document's points. A positive integer, at least `LANCE_WRITE_BATCH_MAX_ROWS`. |
 | `LANCE_WRITE_CONFLICT_ROUNDS` | `5` | Commits one payload update step may make on Lance when other processes write the same table at the same time. A payload update whose values come from a read (a JSON payload key, or rows chosen by a filter) never replays its old values after a commit conflict: it reads again and commits anew, up to this many commits, and then fails its callers. Must be a positive integer. Ignored by Qdrant. |
+| `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` | `120` | Seconds a Lance write that keeps Lance's own conflict retries (an upsert, a delete, a payload update of typed columns only) may spend retrying after commit conflicts with other processes. Lance always makes one attempt and starts no new one after this time; its own default of 30 s allows only a few attempts when commits are slow (for example a distant commit store database), and the write then fails with "Too many concurrent writers". Writes whose values come from a read are bounded by `LANCE_WRITE_CONFLICT_ROUNDS` instead. Must be a positive number; startup stops otherwise. Ignored by Qdrant. |
 | `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
 | `LANCE_VECTOR_INDEX_PARTITIONS` | `auto` | IVF partitions of the vector index. `auto` is resolved from the table's row count when the index is built: the power of two nearest to rows / 3072, at least 16 and at most 4096 (32 for about 100,000 rows, 256 for about a million). A positive integer sets it. For `IVF_PQ` the number of sub-vectors is the largest divisor of the dimension that is at most dimension / 8 (128 for 1024 dimensions). Provisional, see *Index defaults*. |
 | `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
 | `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
-| `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. |
+| `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. It also decides the narrow-filter method of `LANCE_EXACT_SCAN_MAX_ROWS`: every partition when the vector index's estimated cache count is at most this cap, the exact scan otherwise (logged once per index at INFO). See *Memory*. |
 | `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
 | `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the API server's store loads its indexes into its session cache, in the background, in a fixed order: `keyword` (used by every hybrid search), the vector index (when one exists), `excerpt` and `file_path`. Each index is loaded on its own: a failure is logged and the next index is still loaded, and one log line names the loaded and missing indexes. `checks.lance_preload` ends `done` (every index loaded), `partial` (some failed), `failed` (none loaded) or `timed_out`, and each of them is ready. Meanwhile the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. The ingest `worker` opens the store at start (its checks still stop it) but does not preload: it only writes. |
+| `LANCE_INDEX_WATCH_SECONDS` | `60` | Seconds between the API server's checks for a new or updated search index (built by `vector-store maintain` or updated by the upkeep, in any process). A changed index is loaded into the session cache in the background, one at a time in the preload order, when its estimated cache weight plus that of the other current indexes fits `LANCE_INDEX_CACHE_SIZE_BYTES`; otherwise one WARNING names it and it is skipped until it changes again. Counted in `mcp_vector_store_index_warmups_total{store,result}` (`done`, `failed`, `skipped_too_large`). `0` turns the watcher off. The ingest `worker` never runs it, and it never changes `checks.lance_preload`. See ADR-047 §13. |
 | `LANCE_COMMIT` | `auto` | `auto`, `conditional` or `postgres`; see *Commit method and probe* and *Postgres commit store*. |
 | `LANCE_VERSION_STORE_DSN` | `DATABASE_URL` when it is a PostgreSQL URL | The PostgreSQL database of the commit store. A SQLAlchemy driver tag (`postgresql+psycopg://`) is removed. Needs the `postgres` extra. |
 
@@ -784,6 +795,18 @@ large vector index in memory, raise `LANCE_INDEX_CACHE_SIZE_BYTES` together
 with the pod's memory limit, leaving at least about 600 MiB for the rest of
 the process.
 
+The cache size also decides how a narrow filter (at most
+`LANCE_EXACT_SCAN_MAX_ROWS` allowed rows) searches an indexed table. When the
+store's estimate of the vector index's cache count (about twice the codebook
+per partition plus the PQ codes) is at most `LANCE_INDEX_CACHE_SIZE_BYTES`,
+it probes every partition; otherwise it scans the allowed rows exactly, which
+on object storage costs one read per row. The default stays 512 MiB. A large
+deployment raises the cache, with the pod's memory limit, to switch to the
+faster path: for 1 million chunks of 1024 dimensions (256 partitions) the
+estimate is about 690 MB (657 MiB), so 512 MiB keeps the exact scan (median 5.46 s for
+a user with about 500 chunks, 4 searches at once), while 768 MB was measured
+at a median of 1.16 s with recall@10 of 0.998 (ADR-047, *Search method*).
+
 **Index defaults.** `LANCE_VECTOR_INDEX_PARTITIONS=auto`, the PQ sub-vector
 rule, `LANCE_NPROBES=auto` and `LANCE_SEARCH_CANDIDATES=40` are provisional,
 until a quantization benchmark decides the final index type and compression.
@@ -815,8 +838,14 @@ runs these steps, in this order:
 | --- | --- | --- |
 | `LANCE_VERSION_RETENTION` | `1d` | Versions older than this are removed; the latest never is. |
 | `LANCE_MAINTENANCE_INTERVAL` | `1d` | How often the in-process schedule runs; `0` turns it off. |
+| `LANCE_UPKEEP_SMALL_FRAGMENTS` | `32` | Small fragments (under 50,000 live rows) that start an upkeep during imports; `0` turns this trigger off. See *Upkeep during imports* below. |
+| `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
+| `LANCE_KEY_INDEX_UNINDEXED_ROWS` | `2000` | Rows the `id` index misses that start a key-index refresh (only the write-path BTREEs, checked at most every 10 s); `0` turns it off. Runs in the upkeep's runner, so `LANCE_UPKEEP_MIN_INTERVAL=0` turns it off too. |
+| `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
+| `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` in the worker, `50000` in the API server | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. The lower default applies where the API server runs the upkeep (no `INGEST_QUEUE=postgres`). See *Upkeep during imports* below. |
+| `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |
 
-Both take a number of seconds or a number with `s`, `m`, `h` or `d`
+The two durations take a number of seconds or a number with `s`, `m`, `h` or `d`
 (`90s`, `30m`, `12h`, `1d`). An invalid value stops the server at startup
 (and makes the command exit 2).
 
@@ -844,11 +873,116 @@ nextcloud-mcp-server vector-store maintain
 ```
 
 The command runs whenever it is called (it does not check whether the table
-is due), but takes the same claim. Exit codes: `0` the table was maintained,
-or the run was skipped because another run holds the claim; `1` the run
-failed (deletes still failing after 3 tries included); `2` invalid usage or
+is due), but takes the same claim. Exit codes: `0` the table was maintained
+(a build skipped above `LANCE_INDEX_BUILD_MAX_ROWS` included), or the run was
+skipped because another run holds the claim; `1` the run failed (deletes
+still failing after 3 tries included), or maintenance succeeded and was
+recorded but an index build failed (the message says so and names
+`vector-store build-index` to repeat the build); `2` invalid usage or
 settings, for example a store other than Lance or an invalid
-`LANCE_VERSION_RETENTION`.
+`LANCE_VERSION_RETENTION` or `LANCE_INDEX_BUILD_MAX_ROWS`.
+
+*Index builds of the command.* The in-process schedule never builds
+indexes; besides `vector-store maintain`, only the upkeep builds, and only a
+missing vector index up to `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` (see *Upkeep
+during imports*). After
+steps 1–4 and the recorded success, still under the claim, the command:
+
+1. leaves a table of at most `LANCE_EXACT_SCAN_MAX_ROWS` rows without a
+   vector index (searches scan it anyway);
+2. otherwise builds the vector index when it is **missing**, or on
+   **growth**: with `LANCE_VECTOR_INDEX_PARTITIONS=auto`, when the partition
+   count `auto` gives for the current row count is at least **2×** the
+   partition count of the built index (one power-of-two step, so about one
+   rebuild per doubling of the table). With a fixed partition count growth
+   never triggers a rebuild, and at the 4096 cap of `auto` no further growth
+   rebuild happens. Between rebuilds new rows join the index through the
+   index update of step 2;
+3. builds the scalar and full-text indexes the table lacks, after the vector
+   step, also when the vector step failed.
+
+A table too small to train the vector index (see `build-index` below) is
+skipped with an INFO line. **`LANCE_INDEX_BUILD_MAX_ROWS`** (default
+`1000000`; `0` turns the command's builds off) caps the row count the command
+builds on: above it, nothing is built and one WARNING line gives the row
+count, the limit and the indexes wanted, says that the job's memory may not
+hold the build, and names `nextcloud-mcp-server vector-store build-index`
+(run as a job with more memory) and `LANCE_INDEX_BUILD_MAX_ROWS`; the run
+still exits 0. Because the builds run after the success is recorded, a build
+that fails, or a job killed for memory or stopped at its deadline during
+the build, still leaves the maintenance done; Lance commits an index
+atomically, so the previous index stays, and files of a build that never
+committed go by the 7-day rule of the cleanup.
+
+Each build logs one line: `Lance index build done: kind=vector reason=missing
+source=command rows=… partitions=… seconds=…` (or `kind=text` with the
+columns, or `reason=growth`) on success, and `Lance index build failed:
+kind=… reason=… source=command <error type>: <first line> seconds=…` at
+ERROR on a failure. The upkeep's builds say `source=upkeep`.
+Skips above the limit start with `Lance index build skipped`. The job
+exposes no metrics endpoint, so count these lines in your log store, for
+example with Loki, selecting the job's pods by their labels (Kubernetes sets
+`job-name` on a Job's pods; use the label name your log collector maps it to):
+
+```logql
+sum by (job_name) (
+  count_over_time({namespace="<namespace>", job_name=~"<cronjob-name>-.*"} |= "Lance index build done" [1d])
+)
+```
+
+Replace the filter text with `Lance index build failed` or `Lance index
+build skipped` to count failures or skips.
+
+*I/O buffer of the commands.* `vector-store maintain` and `vector-store
+build-index` set `LANCE_DEFAULT_IO_BUFFER_SIZE=268435456` (256 MiB) in their
+own process when it is unset, instead of Lance's default of 2 GiB that its
+scans and compaction use. Lance reads the variable once per process, at its
+first read, so the commands set it before they open the table. Set
+`LANCE_DEFAULT_IO_BUFFER_SIZE` in the job's environment to use another value;
+it is kept as given. The process that runs the in-process schedule and the
+upkeep (the worker with `INGEST_QUEUE=postgres`, otherwise the API server)
+sets the same default at its start and logs the value in effect; it then
+applies to that process's searches too. Other processes never set it.
+
+*Upkeep during imports.* While documents are imported, the process that runs
+the schedule checks the table at most once a minute after its writes. When it
+has `LANCE_UPKEEP_SMALL_FRAGMENTS` small fragments or
+`LANCE_UPKEEP_UNINDEXED_ROWS` unindexed rows, and no upkeep ran within
+`LANCE_UPKEEP_MIN_INTERVAL`, it compacts up to 200,000 rows of small
+fragments and brings the indexes up to date, without blocking writes. It
+removes no version and does not replace the daily run. It shares the daily
+run's claim: the daily run waits for a running upkeep. The gauges
+`mcp_vector_store_fragments` and `mcp_vector_store_unindexed_rows` and the
+counter `mcp_vector_store_upkeep_runs_total{result}` show how it keeps up.
+
+The upkeep also builds a **missing vector index**. The build belongs to the
+process that runs the upkeep and does not depend on ingest jobs: when a check
+finds more than `LANCE_EXACT_SCAN_MAX_ROWS` rows and no vector index, it
+builds the index at once (no minimum interval), under the upkeep's claim,
+after the compaction and index update when those are due. Writes keep
+committing during the build. Where that process parses PDFs, the build runs
+under the parse gate like the rest of the upkeep, and a `busy` result is
+tried again at the next check. It never rebuilds an existing index (growth is
+left to the daily run). Above `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` it logs one
+WARNING and leaves the build to the daily `vector-store maintain` (up to
+`LANCE_INDEX_BUILD_MAX_ROWS`) or `vector-store build-index`. A build start
+with no recorded end (a process killed during a build), or a failed build,
+less than an hour old stops another upkeep build; a conflict or a cancelled
+build is tried again at the next check. That back-off and a table too small
+to train are checked before the parse gate, so they hold back no PDF parse. **The index should exist within 10 minutes** of
+the table passing the threshold, once that process is up; `busy` results
+while PDFs are parsed, that back-off, and a process that stops first do not
+count (a stopped process repeats the build at its next start, and the daily
+run is the backstop). The gauge `mcp_vector_store_vector_index_missing` is 1
+while the index is missing above the threshold, and
+`mcp_vector_store_vector_builds_total{result}` counts `done`, `conflict`,
+`failed`, `too_large`, `shortfall` and `backoff`. An index built this early
+is trained on few rows and costs about 3 points of Recall@20 until the daily
+run retrains it at the next growth step. A build at 200,000 rows of 1,024
+dimensions peaked at about 1.5 GB of memory, so **where the API server runs
+the upkeep** (no `INGEST_QUEUE=postgres`) the cap defaults to 50,000 rows,
+which suits a 1Gi memory limit; raise it only with more memory. The worker
+defaults to 200,000 rows within a 2.5Gi limit.
 
 The gauge `mcp_vector_store_maintenance_last_success_timestamp_seconds`
 (label `store`) exports the last success recorded in the database, from
@@ -916,7 +1050,10 @@ indexes only on a table that holds no rows (a new table, or one left empty by
 a server that stopped before indexing it). On a table that holds rows and
 lacks any of them, the server builds nothing, logs one warning naming
 `vector-store build-index` and the missing index columns, and serves without
-them (searches scan). The server never builds the vector index. Run the
+them (searches scan). The upkeep of the process that runs it builds a
+missing vector index up to `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` rows, and the
+daily `vector-store maintain` job builds missing indexes up to
+`LANCE_INDEX_BUILD_MAX_ROWS` rows (see above). For a larger table, run the
 command after the first bulk load, and again after many writes: rows written
 after a build are still found, by a scan beside the index, which gets slower
 as they accumulate.
@@ -930,12 +1067,17 @@ the command reopens the latest version and builds the vector index again, up
 to 3 attempts in all, then exits 1 with a message saying it can be run again.
 A failed build leaves the previous index in place.
 
-**Memory of the job.** Measured at one million rows: the vector index build
-peaked at 3.2 GB with `LANCE_VECTOR_INDEX_SAMPLE_RATE=64` (Lance's own
-default sample rate went past 4 GB), and the text index build at 0.8 GB.
-These figures were measured with an explicit partition count, before the
-`auto` default; the peak at other settings, `auto` partitions included, was
-not measured. Size the job's memory limit from them with headroom.
+**Memory of the job.** Measured on a table of one million rows holding only
+ids and 1024-dimension dense vectors, with `IVF_PQ` (cosine, 8 bits, 128
+sub-vectors), `LANCE_VECTOR_INDEX_SAMPLE_RATE=64`, `auto` partitions and the
+commands' 256 MiB I/O buffer: the vector index build peaked at about 0.9 GB
+of resident memory under a 1536Mi memory and 1-core limit, in about 11
+minutes. With Lance's default 2 GiB I/O buffer, a build at 300,000 rows was
+killed for memory at the same 1536Mi limit. With the 256 MiB buffer,
+compaction and the index update also used about a third less memory. Not
+measured: tables with text, sparse vectors and scalar indexes; more than one
+million rows; a rebuild over an existing index; compaction of a large
+backlog. Size the job's memory limit with headroom.
 
 Qdrant (the default; no `LANCE_*` setting):
 
@@ -1019,6 +1161,41 @@ recreate it.
 VECTOR_STORE_STATUS_TOKEN=<a long random secret>
 curl -H "Authorization: Bearer $VECTOR_STORE_STATUS_TOKEN" \
   http://localhost:8000/internal/vector-store/status
+```
+
+### Clear failed documents — `POST /internal/vector-store/failed-documents/clear`
+
+The control plane calls this route, inside the cluster, to retry a tenant's
+failed documents. It clears terminal dead-letter markers and failed
+placeholders, so the next scan queues those documents again through its normal
+gate. It queues nothing itself, and it never touches indexed chunks or soft
+markers that are still counting failures. See the recovery procedure in
+[observability](observability.md#recovering-documents-dead-lettered-by-an-outage).
+
+- **Access.** Set `VECTOR_STORE_FAILURES_TOKEN` (a secret). The route is
+  mounted only when vector sync is enabled and this token is set; otherwise
+  the path answers 404. A request must send `Authorization: Bearer <token>`.
+- **Why a separate token.** The status route only reads, but this one deletes
+  failure state. With a shared secret, anyone holding the read token could
+  also clear failures. Two secrets can each be issued, rotated or withdrawn on
+  their own. The status token is **not** accepted here.
+- **Request body.** `{"dry_run": true, "reasons": ["timeout", "placeholder_failed"]}`.
+  `dry_run` defaults to `true` (count only). Without `reasons`, every reason is
+  cleared. `placeholder_failed` selects failed placeholders, which carry no
+  reason of their own. An unknown reason is accepted and matches nothing.
+- **Response.** `{"dry_run", "complete", "matched", "cleared", "by_reason"}`,
+  where `by_reason` maps each reason that matched something to
+  `{"matched", "cleared"}`. The response holds no document ids.
+- **Status codes.** 200 on success. 400 for an unknown key, a body that is not
+  an object, a non-boolean `dry_run`, an empty `reasons` list or a reason that
+  is not a non-empty string. 401 (empty body) for a missing or wrong bearer.
+  404 when the route is not mounted. 503 when the store fails partway; the
+  body then carries the counts cleared so far and `"complete": false`.
+
+```bash
+curl -X POST -H "Authorization: Bearer $VECTOR_STORE_FAILURES_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"dry_run": true}' \
+  http://localhost:8000/internal/vector-store/failed-documents/clear
 ```
 
 ### Qdrant Vector Database Modes
@@ -1256,6 +1433,7 @@ VECTOR_SYNC_FAST_CONCURRENCY=         # Fast-tier worker concurrency (default: u
 VECTOR_SYNC_STRUCTURED_CONCURRENCY=   # Structured-tier worker concurrency (default: unset)
 VECTOR_SYNC_QUEUE_MAX_SIZE=10000      # Max queued documents (default: 10000)
 VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS=5 # Quiet period before a webhook Collectives page is queued (default: 5, 0 = off)
+EMBEDDING_EXTRA_CONCURRENT_REQUESTS=  # Extra embedding requests per process, shared by all documents (default: unset = 4, Ollama 0)
 
 # Document chunking settings (for vector embeddings)
 DOCUMENT_CHUNK_SIZE=2048              # Characters per chunk (default: 2048)
@@ -1263,6 +1441,56 @@ DOCUMENT_CHUNK_OVERLAP=200            # Overlapping characters between chunks (d
 DOCUMENT_CHUNK_PAGE_PACK=false        # Merge consecutive sub-budget PDF pages into one chunk (default: false)
 CHUNKING_CONFIG_VERSION=1             # Chunker config generation; bump on any chunker behaviour change (default: 1)
 ```
+
+#### Concurrent embedding requests per document
+
+A document's chunk texts are embedded in batches (100 texts for OpenAI-compatible
+endpoints and the gateway, 64 for Mistral, Ollama's character-bounded batches).
+On the indexing path, each document always has **one request of its own**: it
+takes no slot and never waits. `EMBEDDING_EXTRA_CONCURRENT_REQUESTS` counts the
+**extra** requests a process may run on top of those, shared by every document
+the process indexes:
+
+- A document takes a free slot only without waiting, when it starts and each
+  time one of its requests finishes while it still has unstarted batches. It
+  never holds more slots than it has unstarted batches. When no slot is free it
+  simply goes on with its own request, so a document never waits for a slot.
+- Each request (the document's own and each slot's) sends the next unstarted
+  batch until none is left; vectors come back in input order and the token
+  count is the sum of the batches, as before.
+- Defaults when unset: **4** for the OpenAI-compatible, gateway and Mistral
+  providers, **0** for Ollama (it embeds serially, and large batches already
+  approach the read timeout). An explicit value applies to all of them. **0**
+  means one request at a time per document, the behaviour before this setting.
+  Bedrock is not affected. Negative values are rejected at startup.
+- **Upper bound:** the most embedding requests one process has in flight is the
+  number of documents embedding at the same time (at most the worker
+  concurrency) **plus** this setting.
+- Search queries (`embed()` / `embed_with_usage()`) never count toward the limit
+  and never wait for it. The upstream embedding service is still shared, so a
+  query can still queue *there* behind indexing work.
+- The limit is per process: each worker process and each replica has its own,
+  and they add up. An organisation-wide budget can only be enforced by the
+  embedding service itself. The limiter is sized once, so a change needs a
+  restart.
+
+**Memory.** For a process with D documents embedding at once, the setting at E,
+1,024-dimension vectors and batches of 100:
+
+- Results: each document's result list is held today already, about 33 MB per
+  1,000 chunks (1,000 × 1,024 floats at about 32 bytes per Python float in a
+  list). It does not grow: batches that finish early hold the same vectors that
+  end up in the final list.
+- Responses: what grows is the response being read and parsed, about
+  100 × 1,024 floats per request: about 2 MB of JSON text plus about 3 MB of
+  parsed lists while decoding, so about 5 MB per request in flight.
+- The peak is D × 5 MB without extra requests and at most (D + E) × 5 MB with
+  them, so the extra is at most E × 5 MB: about 20 MB with E = 4 (about 60 MB
+  with 3,072-dimension vectors). It depends only on E, not on the number or size
+  of documents, because the slots are shared by the whole process. With D = 8
+  and E = 4: about 40 MB before, at most about 60 MB after.
+- Request bodies are chunk texts that are already in memory (well under 1 MB per
+  batch).
 
 `VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` applies to `collective_page` tasks that
 arrive on the change webhook (Astrolabe's `collectives_sync` preset). The
@@ -1410,6 +1638,12 @@ sum(rate(astrolabe_document_ingest_rejected_total{reason="oversize"}[1h]))
 > letters for the tenant, not just oversize ones, so genuinely corrupt files are
 > re-attempted once too. On a large tenant that is a thundering herd — roll the
 > change out one tenant at a time and watch ingest queue depth.
+>
+> To re-drive only some dead letters (for example those an OCR outage left
+> behind), use the targeted admin endpoint instead:
+> `POST /api/v1/admin/dead-letters/redrive`, filtered by reason, failure
+> window, document type or path prefix. See
+> [Recovering documents dead-lettered by an outage](observability.md#recovering-documents-dead-lettered-by-an-outage).
 
 #### Markdown page ceiling (structured tier)
 
@@ -2159,6 +2393,7 @@ equivalent.** Operators who need a runtime toggle should open an issue.
 | `VECTOR_SYNC_MAX_INDEX_FAILURES` | ⚠️ Optional | `5` | Consecutive failed **index** attempts before a document is dead-lettered instead of re-queued by the next scan (GH #1345). A hard *parse* failure at the deepest tier is terminal on its first attempt; an embedding / Qdrant / transport failure is treated as transient at first, so parking it takes this many rounds — otherwise a backend outage would drop every in-flight document. The count is per content-version (`etag` + escalation-tier signature) and is cleared by a successful index, so it bounds only *persistent* failure. Each attempt already costs the in-process retries, so the default spans roughly 5 scan cycles. Must be `>= 1`; `1` parks on the first exhausted-retry round. |
 | `VECTOR_SYNC_FAST_CONCURRENCY` | ⚠️ Optional | unset | Per-tier override for the **fast** ingest worker's concurrency. Unset inherits `VECTOR_SYNC_PROCESSOR_WORKERS`. Must be `>= 1` when set. Resolution precedence: the worker `--concurrency` flag > this tier override > `VECTOR_SYNC_PROCESSOR_WORKERS`. |
 | `VECTOR_SYNC_STRUCTURED_CONCURRENCY` | ⚠️ Optional | unset | Per-tier override for the **structured** ingest worker's concurrency. Unset inherits `VECTOR_SYNC_PROCESSOR_WORKERS`. Must be `>= 1` when set. Same precedence as `VECTOR_SYNC_FAST_CONCURRENCY`. |
+| `EMBEDDING_EXTRA_CONCURRENT_REQUESTS` | ⚠️ Optional | unset (4; Ollama 0) | Extra concurrent embedding requests per process on the indexing path, on top of each document's own request, shared by all documents. A document never waits for a slot. Unset: 4 for OpenAI-compatible, gateway and Mistral, 0 for Ollama; an explicit value applies to all of them; 0 = one request at a time per document. Upper bound per process: documents embedding at once + this value. Search queries do not count toward it. Per process and replica; needs a restart. Must be `>= 0`. Memory: see [Concurrent embedding requests per document](#concurrent-embedding-requests-per-document). |
 | `VECTOR_SYNC_QUEUE_MAX_SIZE` | ⚠️ Optional | `10000` | Max queued documents |
 | `OLLAMA_BASE_URL` | ⚠️ Optional | - | Ollama API endpoint for embeddings |
 | `OLLAMA_EMBED_MAX_BATCH_CHARS` | ⚠️ Optional | `16000` | Character budget for one `/api/embed` request. Ollama embeds a batch serially, so a request's wall clock tracks the batch's **total text**, not its item count — a fixed 32-item batch carried up to ~65k chars at the default `DOCUMENT_CHUNK_SIZE` and could not complete inside the read timeout on a CPU-only instance (GH #1345). Lower it if large documents still time out; raise it on a GPU instance to cut request overhead. The 32-item cap still applies as a second bound (Ollama issue #6262 reports quality degradation above it). A single chunk larger than this budget is sent on its own rather than split. |
@@ -2325,6 +2560,28 @@ Notes:
   `DROP TABLE IF EXISTS procrastinate_jobs, procrastinate_events,
   procrastinate_periodic_defers, procrastinate_workers CASCADE;` (plus the
   `procrastinate_*` types/functions if removing the extension entirely).
+- **Prepare slots.** `INGEST_PREPARE_SLOTS` (a positive integer, unset by
+  default) limits the documents of one worker process that fetch, parse,
+  chunk and embed at once; unset means no limit beyond the job concurrency.
+  The slot is taken before a job's first fetch and released before its store
+  writes, so an operator can raise the worker's job concurrency (more
+  documents waiting for a shared commit, see `LANCE_WRITE_MAX_WAIT`) while
+  preparation stays as limited as before. PDF parses stay limited by
+  `DOCUMENT_PARSE_PROCESS_SLOTS`, and waiting for a slot counts against no
+  parse timeout. A job that gets no slot within
+  `INGEST_PREPARE_WAIT_SECONDS` (a positive number, default `600`; it has an
+  effect only with `INGEST_PREPARE_SLOTS`) is deferred on its own queue for
+  30 s plus up to 30 s of jitter, logged as `outcome=deferred` and counted in
+  `mcp_ingest_prepare_deferrals_total`. It leaves `doing`, so the stalled-job
+  sweep never re-queues it. Each deferral is a procrastinate retry and
+  advances the job's attempt count, which the transient-retry cap
+  (`INGEST_TRANSIENT_MAX_ATTEMPTS`) also reads; with the default wait
+  deferrals are rare.
+- **Bound on time in `doing`.** Startup refuses settings where
+  `INGEST_PREPARE_WAIT_SECONDS` (counted only with `INGEST_PREPARE_SLOTS`)
+  plus 2 × `LANCE_WRITE_MAX_WAIT` (Lance only) exceeds half of
+  `INGEST_DOING_MAX_SECONDS`; the other half is left for preparation and
+  commits.
 
 ---
 
@@ -2891,9 +3148,64 @@ the server, not the proxy's public address. Examples:
 | Kubernetes, nginx-ingress or Envoy Gateway | the cluster **pod** CIDR, e.g. `10.42.0.0/16` |
 | Proxy on the same host (`--net=host`, local dev) | `127.0.0.1` (already the default) |
 
-This affects more than log readability: rate limiting on OAuth dynamic client
-registration is keyed on the client address, so while the real address is unknown
-every client behind the proxy shares a single bucket.
+This affects more than log readability. While the real address is unknown, every
+client behind the proxy counts as one caller for these limits:
+
+- OAuth dynamic client registration, limited per client address.
+- Failed passwords on the app-password, access and scope routes under
+  `/api/v1/users/`, limited per client address and user. Without the real address,
+  a stranger's wrong guesses can lock a user out of these routes for an hour.
+- Failed passwords for any user, on those routes and in multi-user BasicAuth mode,
+  limited per client address (see [below](#nextcloud-brute-force-protection)).
+
+If only the Astrolabe app uses `/api/v1/users/`, also allow that path only from your
+Nextcloud server's address at the proxy.
+
+### Nextcloud brute-force protection
+
+Nextcloud counts failed logins per address, and every login this server checks comes
+from the server's own address. After more than 10 failures in 30 minutes, Nextcloud 32
+and later answer 429 to that address for **all** users. Older versions delay each
+login instead.
+
+To keep one client from causing that, the server stops checking passwords from a
+client address after 7 rejected ones in 30 minutes and answers 429 with `Retry-After`.
+This covers `/api/v1/users/` and multi-user BasicAuth mode. It applies to everyone
+behind that address, including users with a valid password, so set
+`FORWARDED_ALLOW_IPS` if clients reach the server through a proxy.
+
+Failures from several client addresses still add up in Nextcloud. To rule the block
+out, add this server's address, as Nextcloud sees it, to the brute-force allowlist:
+
+```bash
+# Use a free number if whitelist_1 is taken
+occ config:app:set bruteForce whitelist_1 --value=203.0.113.5/32
+```
+
+Nextcloud then no longer slows down password guessing through this server, so keep
+`/api/v1/users/` restricted as described above.
+
+In multi-user deployments (OAuth, Login Flow v2 or multi-user BasicAuth) the server
+checks whether its address is on the allowlist: once at startup, then every
+`NEXTCLOUD_BRUTEFORCE_CHECK_INTERVAL` seconds (default 900, minimum 60; a lower value
+is raised to 60 with a warning). The check asks Nextcloud's capabilities endpoint
+without a login. Each check sets the gauge
+`mcp_nextcloud_bruteforce_allowlist_state{state}` on the metrics port to 1 on the
+current state and 0 on the other two:
+
+| `state` | Meaning |
+|---|---|
+| `allowlisted` | Nextcloud reports this server's address on the allowlist |
+| `not_allowlisted` | Nextcloud reports it is not on the allowlist |
+| `unknown` | The check failed (no connection, timeout, non-2xx answer, unreadable or unexpected answer), or Nextcloud does not report the allowlist |
+
+The server logs only on a change of state (and at the first check): INFO for
+`allowlisted`, WARNING for `not_allowlisted` and for `unknown` (with the reason).
+
+Nextcloud reports the allowlist whether or not brute-force protection is switched on.
+With protection off and no entry, the state is therefore `not_allowlisted`; adding the
+entry is harmless then. Nextcloud 26 and older do not report the allowlist, so the
+state there is always `unknown`.
 
 ### Prefer a CIDR over `*`
 

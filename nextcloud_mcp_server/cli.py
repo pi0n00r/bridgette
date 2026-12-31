@@ -2,6 +2,7 @@ import contextlib
 import ipaddress
 import logging
 import logging.config
+import sys
 from importlib.metadata import version
 from typing import TYPE_CHECKING
 
@@ -38,6 +39,11 @@ from nextcloud_mcp_server.observability import (
 from nextcloud_mcp_server.server import AVAILABLE_APPS
 
 from .app import get_app
+
+if sys.platform == "win32":  # pragma: no cover - win32-only path
+    resource = None
+else:
+    import resource
 
 # Scopes the AS proxy requests from Nextcloud on top of what the MCP client
 # asks for, when NEXTCLOUD_OIDC_SCOPES is unset. Nextcloud grants the
@@ -332,6 +338,7 @@ def run(
     logging.config.dictConfig(uvicorn_log_config)
 
     _log_forwarded_allow_ips(settings.forwarded_allow_ips)
+    _raise_open_files_limit()
 
     uvicorn.run(
         app=app,
@@ -576,6 +583,35 @@ async def _run_worker(
     )
 
 
+_OPEN_FILES_TARGET = 65536
+
+
+def _raise_open_files_limit() -> None:
+    """Raise this process's soft limit for open files, up to the hard limit.
+
+    Containers commonly start with a soft limit of 1024. Lance opens a
+    connection per small file it reads from object storage, hundreds at once,
+    and past the limit anything can fail: a token file, a PDF, a database
+    connection. Never lowers a limit; a platform that refuses only warns.
+    """
+    if resource is None:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    unlimited = resource.RLIM_INFINITY  # -1 on Linux, so never compare by size
+    target = _OPEN_FILES_TARGET if hard == unlimited else min(_OPEN_FILES_TARGET, hard)
+    if soft == unlimited or soft >= target:
+        logger.info("Open files limit: %s (hard limit %s)", soft, hard)
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ValueError, OSError) as exc:
+        logger.warning("Open files limit stays at %s: %s", soft, exc)
+        return
+    logger.info(
+        "Open files limit raised from %s to %s (hard limit %s)", soft, target, hard
+    )
+
+
 def _sweep_spools_at_startup(settings) -> int:
     """Clear ingest spool files left behind by a previous worker; returns count.
 
@@ -681,8 +717,17 @@ def worker(concurrency: int | None, tier: str | None):
     # uvicorn, so it skips app.py's bootstrap (the WHY lives in the helper's
     # docstring). Done after the queue check so a misconfig fails fast.
     _init_worker_observability(settings)
+    _raise_open_files_limit()
 
     _sweep_spools_at_startup(settings)
+
+    if settings.vector_backend == "lance":
+        from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+            maintenance,
+        )
+
+        # Before the store is opened: Lance reads it once per process.
+        maintenance.default_io_buffer_here(settings, worker=True)
 
     from nextcloud_mcp_server.vector.queue.procrastinate import (  # noqa: PLC0415
         ALL_INGEST_QUEUES,
@@ -993,10 +1038,13 @@ def build_index(only: str | None):
             "VECTOR_BACKEND=lance needs the 'lance' extra (pylance), which is "
             f"not installed: {exc}"
         ) from exc
-    if not logging.getLogger().handlers:
-        logging.basicConfig(
-            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-        )
+    setup_logging(
+        log_format=settings.log_format,
+        log_level=settings.log_level,
+        include_trace_context=settings.log_include_trace_context,
+    )
+    _raise_open_files_limit()
+    lance_build.default_io_buffer()  # before the first Lance read
     try:
         store = lance_build.open_table(settings)
         lance_build.run(store, only)
@@ -1014,14 +1062,19 @@ def maintain():
     """Maintain the Lance table: compaction, index updates, version cleanup.
 
     Runs whenever it is called (no due check) but takes the table's claim:
-    a run that finds another run's claim is skipped. Exit codes: 0 maintained
-    or skipped, 1 failed (deletes still failing included), 2 invalid usage or
-    settings (for example a store other than Lance).
+    a run that finds another run's claim is skipped. After the recorded
+    success it builds a missing (or outgrown) vector index and missing
+    scalar and full-text indexes, up to LANCE_INDEX_BUILD_MAX_ROWS rows.
+    Exit codes: 0 maintained (a build skipped above the limit included) or
+    skipped, 1 failed (deletes still failing, or a failed build after a
+    recorded maintenance, included), 2 invalid usage or settings (for example
+    a store other than Lance).
     """
     try:
         settings = get_settings()
         settings.lance_version_retention_seconds()
         settings.lance_maintenance_interval_seconds()
+        settings.lance_index_build_max_rows_value()
     except ValueError as exc:
         raise click.UsageError(f"Invalid settings: {exc}") from exc
     if settings.vector_backend != "lance":
@@ -1031,6 +1084,9 @@ def maintain():
         )
     try:
         from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+            build as lance_build,
+        )
+        from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
             maintenance as lance_maintenance,
         )
     except ImportError as exc:
@@ -1038,13 +1094,18 @@ def maintain():
             "VECTOR_BACKEND=lance needs the 'lance' extra (pylance), which is "
             f"not installed: {exc}"
         ) from exc
-    if not logging.getLogger().handlers:
-        logging.basicConfig(
-            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-        )
+    setup_logging(
+        log_format=settings.log_format,
+        log_level=settings.log_level,
+        include_trace_context=settings.log_include_trace_context,
+    )
+    _raise_open_files_limit()
+    lance_build.default_io_buffer()  # before the first Lance read
     try:
         db = lance_maintenance.MaintenanceDB(get_database_url())
-        outcome = lance_maintenance.maintain(settings, db)
+        outcome = lance_maintenance.maintain(settings, db, build_indexes=True)
+    except lance_maintenance.BuildPhaseError as exc:
+        raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 -- one clear line, exit 1
         first = (str(exc).splitlines() or [""])[0]
         raise click.ClickException(

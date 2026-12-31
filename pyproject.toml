@@ -1,6 +1,6 @@
 [project]
 name = "nextcloud-mcp-server"
-version = "0.300.1"
+version = "0.313.0"
 description = "Model Context Protocol (MCP) server for Nextcloud integration - enables AI assistants to interact with Nextcloud data"
 authors = [
     {name = "Chris Coutinho", email = "chris@coutinho.io"}
@@ -11,8 +11,8 @@ requires-python = ">=3.11,<3.15"  # onnxruntime has no cp315 wheels yet
 keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude", "webdav", "caldav", "carddav"]
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
-    # Released in lockstep: commitizen bumps this pin with the version.
-    "nextcloud-client==0.300.1",
+    # Released in lockstep: release-please bumps this pin with the version.
+    "nextcloud-client==0.313.0", # x-release-please-version
     "mcp[cli] (>=2.4,<2.5)",
     "httpx2>=2.5.0",
     "jsonschema>=4.26.0,<5.0", # Personal live operation input validation
@@ -20,8 +20,9 @@ dependencies = [
     # some other dependency happened to pull it in — the accident that broke
     # #1285 when the resolver stopped doing so. Declared explicitly so the
     # install closure no longer depends on a transitive coincidence.
-    "anyio>=4.0", # structured concurrency, used throughout
-    "uvicorn @ git+https://github.com/pi0n00r/uvicorn.git", # fork: dual-stack listener
+    # Keep the maintained dual-stack Uvicorn fork and cap anyio minor updates.
+    "anyio>=4.0,<4.17",
+    "uvicorn @ git+https://github.com/pi0n00r/uvicorn.git",
     "cryptography>=42.0", # auth/storage.py token encryption
     "lxml>=5.0", # client/calendar.py CalDAV XML parsing
     "markupsafe>=3.0", # auth/userinfo_routes.py escapes rendered identity data

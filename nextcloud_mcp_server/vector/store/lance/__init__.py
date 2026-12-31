@@ -4,11 +4,18 @@ Imported only when ``VECTOR_BACKEND=lance``, by the store factory: importing
 it needs the ``lance`` extra (``pylance``).
 """
 
+# ruff: noqa: E402 -- lance_logs.install() runs before the store imports
 from __future__ import annotations
 
 import logging
 
 import anyio
+
+from nextcloud_mcp_server.observability import lance_logs
+
+# Before the first ``import lance`` (in .store): Lance's log lines go through
+# Python logging, in the process's LOG_FORMAT.
+lance_logs.install()
 
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import get_settings
@@ -130,6 +137,10 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
         write_batch_max_rows=settings.lance_write_batch_max_rows,
         write_conflict_rounds=settings.lance_write_conflict_rounds,
         commit_store=commit_store,
+        write_retry_timeout_seconds=float(settings.lance_write_retry_timeout_seconds),
+        write_max_wait_seconds=float(settings.lance_write_max_wait_seconds()),
+        write_min_rows=settings.lance_write_min_rows,
+        write_queue_max_rows=settings.lance_write_queue_max_rows,
     )
     await store.ensure_ready()
     # In the background: the server answers while the indexes load, and
@@ -137,6 +148,8 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
     # Only the API server preloads; the ingest worker never searches.
     if preload:
         store.start_preload(settings.lance_preload_timeout_seconds)
+        # Warms indexes another process builds or updates later (ADR-047 §13).
+        store.start_index_watcher(settings.lance_index_watch_seconds)
     _image_vector_ready = width is not None
     _store = store
     return store

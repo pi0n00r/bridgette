@@ -65,6 +65,10 @@ ALLOWED = {
         "query_filter is built by the caller with build_base_filter_conditions"
     ),
     "vector/dead_letter.py::is_dead_lettered": "document-scoped marker lookup",
+    "vector/dead_letter.py::clear_failed_documents": (
+        "failure records only; the filter requires is_placeholder, so image "
+        "points are never selected"
+    ),
     "vector/status_counts.py::count_dead_lettered": "dead-letter tombstones",
     "vector/status_counts.py::count_images._run": (
         "the image counts of the sync status target image points"
