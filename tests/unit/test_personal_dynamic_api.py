@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import anyio
@@ -302,3 +303,45 @@ async def test_response_byte_ceiling_fails_closed(monkeypatch):
     )
     with pytest.raises(ValueError, match="exceeds byte limit"):
         await catalogue.call(get_name, {"path": {"item_id": 1}})
+
+
+@pytest.mark.anyio
+async def test_search_supports_multi_term_queries_and_stable_pages():
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/apps"):
+            return httpx2.Response(200, json={"ocs": {"data": [{"id": "demo"}]}})
+        return httpx2.Response(200, json={"ocs": {"data": _document()}})
+
+    catalogue = _catalogue(handler)
+    first = await catalogue.search(query="item demo", limit=1)
+    second = await catalogue.search(query="demo item", limit=1, offset=1)
+
+    assert first["total_matches"] == second["total_matches"] == 2
+    assert first["returned"] == second["returned"] == 1
+    assert first["next_offset"] == 1
+    assert second["next_offset"] is None
+    assert first["operations"][0]["operation"] != second["operations"][0]["operation"]
+    with pytest.raises(ValueError, match="offset"):
+        await catalogue.search(offset=-1)
+
+
+@pytest.mark.anyio
+async def test_search_response_is_bounded_and_can_resume(monkeypatch):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/apps"):
+            return httpx2.Response(200, json={"ocs": {"data": [{"id": "demo"}]}})
+        return httpx2.Response(200, json={"ocs": {"data": _document()}})
+
+    monkeypatch.setattr(
+        "nextcloud_mcp_server.personal_dynamic_api._MAX_SEARCH_RESPONSE_BYTES",
+        1000,
+    )
+    catalogue = _catalogue(handler)
+    first = await catalogue.search(limit=2)
+    assert first["returned"] == 1
+    assert first["byte_limit_reached"] is True
+    assert first["next_offset"] == 1
+    assert len(json.dumps(first, separators=(",", ":")).encode()) <= 1000
+    second = await catalogue.search(limit=2, offset=first["next_offset"])
+    assert second["returned"] == 1
+    assert second["next_offset"] is None

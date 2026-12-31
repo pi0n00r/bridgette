@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import json
 import logging
 import re
 from collections.abc import Callable
@@ -54,6 +55,7 @@ _MAX_APPS = 100
 _MAX_OPERATIONS = 2_000
 _MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
 _DISCOVERY_DEADLINE_SECONDS = 90.0
 
 
@@ -500,11 +502,14 @@ class PersonalDynamicCatalogue:
         method: str = "",
         limit: int = 20,
         refresh: bool = False,
+        offset: int = 0,
     ) -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
+        if not 0 <= offset <= _MAX_OPERATIONS:
+            raise ValueError(f"offset must be between 0 and {_MAX_OPERATIONS}")
         state = await (self.refresh() if refresh else self.ensure())
-        query_value = query.casefold().strip()
+        query_terms = query.casefold().split()
         app_value = app_id.casefold().strip()
         method_value = method.upper().strip()
         matches = []
@@ -519,22 +524,55 @@ class PersonalDynamicCatalogue:
                     operation.path,
                 )
             ).casefold()
-            if query_value and query_value not in haystack:
+            if any(term not in haystack for term in query_terms):
                 continue
             if app_value and operation.app_id.casefold() != app_value:
                 continue
             if method_value and operation.method != method_value:
                 continue
-            matches.append(operation.summary_payload())
-        return {
+            matches.append(operation)
+
+        result: dict[str, Any] = {
             "complete": state.complete,
             "stale": state.stale,
             "generation": state.generation,
             "total_matches": len(matches),
-            "returned": min(len(matches), limit),
-            "operations": matches[:limit],
+            "offset": offset,
+            "returned": 0,
+            "next_offset": None,
+            "byte_limit_reached": False,
+            "operations": [],
             "discovery_errors": state.errors,
         }
+        for operation in matches[offset : offset + limit]:
+            result["operations"].append(operation.summary_payload())
+            result["returned"] += 1
+            if (
+                len(json.dumps(result, separators=(",", ":")).encode())
+                > _MAX_SEARCH_RESPONSE_BYTES
+            ):
+                result["operations"].pop()
+                result["returned"] -= 1
+                if not result["operations"]:
+                    raise ValueError(
+                        "operation schema exceeds search response byte limit"
+                    )
+                result["byte_limit_reached"] = True
+                break
+        while True:
+            next_offset = offset + result["returned"]
+            result["next_offset"] = next_offset if next_offset < len(matches) else None
+            if (
+                len(json.dumps(result, separators=(",", ":")).encode())
+                <= _MAX_SEARCH_RESPONSE_BYTES
+            ):
+                break
+            if not result["operations"]:
+                raise ValueError("operation schema exceeds search response byte limit")
+            result["operations"].pop()
+            result["returned"] -= 1
+            result["byte_limit_reached"] = True
+        return result
 
     async def call(
         self,
@@ -684,8 +722,9 @@ def configure_personal_dynamic_tools(
         method: str = "",
         limit: int = 20,
         refresh: bool = False,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        return await bound.search(query, app_id, method, limit, refresh)
+        return await bound.search(query, app_id, method, limit, refresh, offset)
 
     @mcp.tool(
         name="nc_dynamic_call",

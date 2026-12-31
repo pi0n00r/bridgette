@@ -1,10 +1,10 @@
 # Bridgette Personal and Multi-user
 
-Bridgette v2 is one codebase with two runtime editions. Personal is the
+Bridgette v3 is one codebase with two runtime editions. Personal is the
 maintained default product. Multi-user is a community-supported compatibility
 track for the historical authentication and tenancy paths while the project
 seeks a dedicated maintainer. The application package remains upstream-aligned
-at `0.218.0`; `v2.0.0` introduced the runtime edition boundary.
+at `0.300.1`; `v2.0.0` introduced the runtime edition boundary.
 
 ## Personal
 
@@ -27,6 +27,8 @@ Only primitive path/header parameters, primitive or primitive-array query
 parameters, JSON bodies and simple URL-encoded bodies are supported. Cookie,
 multipart and custom serialization operations are omitted and counted.
 
+Search accepts words in any order and pages deterministically with `offset` and
+`next_offset`; each search result is capped at 2 MiB, including schemas.
 A refresh is atomic: calls use only a complete catalogue generation. If a
 later refresh fails, the last complete generation is retained as stale and can
 be used only with `allow_stale=true`. Curated tools remain available even when
