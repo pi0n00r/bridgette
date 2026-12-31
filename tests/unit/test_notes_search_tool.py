@@ -243,7 +243,7 @@ async def test_rows_carry_doc_type_and_url_with_a_browser_base(client, search_no
     base = "https://cloud.example.test"
 
     with patch(
-        "nextcloud_mcp_server.astrolabe_links.get_settings",
+        "nextcloud_mcp_server.links.get_settings",
         return_value=SimpleNamespace(nextcloud_browser_url=base),
     ):
         result = await search_notes(query="alpha", ctx=CTX)

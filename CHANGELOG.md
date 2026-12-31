@@ -5,6 +5,15 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.313.0 (2026-12-31)
+
+Bridgette 3.x now includes the upstream 0.301.0 through 0.313.0 source
+changes. This application baseline adds optional Lance upkeep and search
+improvements, Deck linkable-row types, and client-address authentication
+limits. The Bridgette product release version is separate from this
+application version. See the upstream 0.313.0 changelog for the full
+component history.
+
 ## Bridgette v3.0.3 (2026-12-31)
 
 Personal Edition live operation search now matches words in any order, pages

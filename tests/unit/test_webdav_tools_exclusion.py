@@ -1823,7 +1823,7 @@ async def test_find_by_type_rows_carry_doc_type_and_url(
 
     fn = webdav_tools["nc_webdav_find_by_type"].fn
     with patch(
-        "nextcloud_mcp_server.astrolabe_links.get_settings",
+        "nextcloud_mcp_server.links.get_settings",
         return_value=SimpleNamespace(nextcloud_browser_url=base),
     ):
         result = await fn(mime_type="application/pdf", ctx=_mock_ctx(fake_client))

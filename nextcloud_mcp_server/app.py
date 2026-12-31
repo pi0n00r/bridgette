@@ -528,7 +528,7 @@ def notify_user_provisioned() -> None:
 def _lance_io_buffer() -> None:
     """The upkeep process's 256 MiB Lance I/O buffer default (ADR-047 §11)."""
     settings = get_settings()
-    if settings.vector_backend != "lance":
+    if not settings.vector_sync_enabled or settings.vector_backend != "lance":
         return
     from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
         maintenance,
