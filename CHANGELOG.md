@@ -1,5 +1,12 @@
 # Changelog - MCP Server
 
+## Bridgette v1.12.30 (2026-12-31)
+
+This packaging correction restores the canonical nextcloud-mcp-server/
+root in the source archive. The application and nextcloud-client baseline
+remains 0.212.0, and the selected v1.12.28 fixes are unchanged. The
+v1.12.29 assets remain immutable historical evidence.
+
 ## Bridgette v1.12.29 (2026-12-30)
 
 The application and nextcloud-client baseline remains `0.212.0`.
