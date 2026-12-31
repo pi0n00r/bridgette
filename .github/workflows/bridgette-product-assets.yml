@@ -124,7 +124,8 @@ jobs:
           set -euo pipefail
           (cd package-source && uv build --all-packages)
           mkdir publication-dist
-          git -C package-source archive --format=tar HEAD | gzip -n > "publication-dist/bridgette-$TAG-source.tar.gz"
+          git -C package-source archive --prefix=nextcloud-mcp-server/ --format=tar HEAD | gzip -n > "publication-dist/bridgette-$TAG-source.tar.gz"
+          python3 scripts/verify-source-archive.py "publication-dist/bridgette-$TAG-source.tar.gz"
           for name in \
             "nextcloud_mcp_server-$VERSION-py3-none-any.whl" \
             "nextcloud_mcp_server-$VERSION.tar.gz" \

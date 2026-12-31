@@ -5,6 +5,14 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## Bridgette v3.0.2 (2026-12-31)
+
+This packaging correction restores the canonical nextcloud-mcp-server/
+root in the source archive and validates member containment before release.
+The application and nextcloud-client baseline remains 0.300.1; the v3.0.0
+migration guide and public contract changes still apply. The v3.0.1 assets
+remain immutable historical evidence.
+
 ## Bridgette v3.0.1 (2026-12-30)
 
 This successor incorporates the first-review fixes after the v3.0.0 source tag.
