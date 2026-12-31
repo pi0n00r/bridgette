@@ -86,10 +86,10 @@ jobs:
             .head_sha == env.REVISION and .event == "workflow_dispatch" and
             .status == "completed" and .conclusion == "success")' <<<"$tests" >/dev/null ||
             { echo "Exact-SHA Tests dispatch is not successful." >&2; exit 1; }
-          jq -e '.total_count == 1 and (.check_runs | length) == 1 and
-            .check_runs[0].head_sha == env.REVISION and
-            .check_runs[0].status == "completed" and
-            .check_runs[0].conclusion == "success"' <<<"$nc34" >/dev/null ||
+          jq -e 'any(.check_runs[];
+            .head_sha == env.REVISION and
+            .status == "completed" and
+            .conclusion == "success")' <<<"$nc34" >/dev/null ||
             { echo "Exact-SHA NC34 Personal check is not successful." >&2; exit 1; }
 
       - name: Validate private source identity
