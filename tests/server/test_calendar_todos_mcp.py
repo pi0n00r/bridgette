@@ -271,8 +271,13 @@ async def test_mcp_search_todos_across_calendars(
         found_uids = {t["uid"] for t in data["todos"]}
         assert result1["uid"] in found_uids
         assert result2["uid"] in found_uids
-        # Every calendar was readable, so nothing was silently skipped
-        assert data["errors"] == []
+        # Other integration fixtures can remove a Deck-generated calendar
+        # between discovery and its todo read. Our two calendars must remain
+        # readable, while the response reports any unrelated race.
+        assert not {error["calendar_name"] for error in data["errors"]} & {
+            cal1_name,
+            cal2_name,
+        }
 
         # A percent-encoded calendar name (as it appears in hrefs) resolves to
         # the same calendar instead of being encoded a second time.
