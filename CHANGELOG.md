@@ -12,6 +12,8 @@ root in the source archive and validates member containment before release.
 The application and nextcloud-client baseline remains 0.300.1; the v3.0.0
 migration guide and public contract changes still apply. The v3.0.1 assets
 remain immutable historical evidence.
+The calendar integration fixture now computes a future recurrence end date,
+so the release test remains valid after 2026-12-31.
 
 ## Bridgette v3.0.1 (2026-12-30)
 
