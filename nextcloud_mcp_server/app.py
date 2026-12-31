@@ -71,7 +71,7 @@ from nextcloud_mcp_server.api import (
     revoke_user_access,
     update_user_scopes,
 )
-from nextcloud_mcp_server.api.passwords import _validate_nextcloud_credentials
+from nextcloud_mcp_server.api.passwords import validate_client_credentials
 from nextcloud_mcp_server.auth import (
     InsufficientScopeError,
     discover_all_scopes,
@@ -107,6 +107,7 @@ from nextcloud_mcp_server.auth.userinfo_routes import (
     user_info_html,
     vector_sync_status_fragment,
 )
+from nextcloud_mcp_server.capabilities import warn_unless_allowlisted
 from nextcloud_mcp_server.config import (
     Settings,
     get_document_processor_config,
@@ -1192,10 +1193,9 @@ class BasicAuthMiddleware:
 
     The credentials are NOT stored persistently. A successful check is
     remembered for ``_VALID_TTL`` seconds, keyed by a hash of the header, so
-    each request doesn't cost a Nextcloud round-trip. Failures are not cached:
-    a negative cache only dedupes an identical bad header, not varied guesses,
-    and before this check every bad tool call already reached Nextcloud, whose
-    brute-force protection remains the throttle.
+    each request doesn't cost a Nextcloud round-trip. Failures are not cached;
+    ``validate_client_credentials`` limits them per client address because
+    Nextcloud's brute-force protection would block this server for every user.
     """
 
     # ponytail: a revoked password stays accepted for up to this long; lower it
@@ -1208,7 +1208,7 @@ class BasicAuthMiddleware:
         self._validated: dict[bytes, float] = {}
 
     async def _verify(
-        self, auth_header: bytes, username: str, password: str
+        self, request: Request, auth_header: bytes, username: str, password: str
     ) -> JSONResponse | None:
         """Return ``None`` if the credential is valid, else the error response."""
         key = hashlib.sha256(auth_header).digest()
@@ -1216,7 +1216,8 @@ class BasicAuthMiddleware:
         if self._validated.get(key, 0.0) > now:
             return None
 
-        _, error = await _validate_nextcloud_credentials(
+        _, error = await validate_client_credentials(
+            request,
             get_settings().nextcloud_host or "",
             username,
             password,
@@ -1252,7 +1253,9 @@ class BasicAuthMiddleware:
                         status_code=401,
                     )
                 else:
-                    error = await self._verify(auth_header, username, password)
+                    error = await self._verify(
+                        Request(scope), auth_header, username, password
+                    )
 
                 if error is not None:
                     error.headers["WWW-Authenticate"] = 'Basic realm="nextcloud"'
@@ -3138,6 +3141,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             # Capture the loop's own CancelScope so shutdown stops just the loop.
             readiness_scope = await tg.start(_readiness_refresh_loop)
             _vector_sync_state.eviction_task_group = tg
+            if oauth_enabled or settings.enable_multi_user_basic_auth:
+                tg.start_soon(warn_unless_allowlisted, settings.nextcloud_host)
             async with _mcp_session_with_login_flow(app):
                 try:
                     yield
