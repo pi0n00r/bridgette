@@ -56,7 +56,7 @@ from nextcloud_mcp_server.providers import get_bm25_service, get_provider
 from nextcloud_mcp_server.search.pdf_highlighter import PDFHighlighter
 from nextcloud_mcp_server.usage import UsageEvent, UsageEventStore
 from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
-from nextcloud_mcp_server.vector import payload_keys
+from nextcloud_mcp_server.vector import payload_keys, write_pacing
 from nextcloud_mcp_server.vector._errors import format_exception_group
 from nextcloud_mcp_server.vector.collection_metadata import build_embedding_identity
 from nextcloud_mcp_server.vector.collective_content import (
@@ -68,6 +68,7 @@ from nextcloud_mcp_server.vector.collective_content import (
 from nextcloud_mcp_server.vector.collective_resolver import resolve_collective_id
 from nextcloud_mcp_server.vector.dead_letter import (
     clear_dead_letter,
+    dead_letter_selection,
     mark_dead_letter,
     record_index_failure,
 )
@@ -90,6 +91,7 @@ from nextcloud_mcp_server.vector.mail_content import (
     format_mail_addresses,
 )
 from nextcloud_mcp_server.vector.placeholder import (
+    _placeholder_selection,
     delete_placeholder_point,
     update_placeholder_status,
 )
@@ -114,13 +116,17 @@ from nextcloud_mcp_server.vector.store.factory import (
     image_vector_ready,
 )
 from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.spans import delete_purpose, store_span
 from nextcloud_mcp_server.vector.store.types import (
     DEFAULT_UPSERT_BATCH_ROWS,
     ChunkRecord,
+    DocumentWriter,
     Eq,
+    Filter,
     Range,
     SparseVector,
     all_of,
+    any_of,
 )
 from nextcloud_mcp_server.vector.text_content import (
     content_hash,
@@ -453,13 +459,14 @@ async def prune_stale_chunks(
     if kept_chunks <= 0:
         return
     try:
-        await store.delete_where(
-            all_of(
-                Eq("doc_id", doc_id),
-                Eq("doc_type", doc_type),
-                Range("chunk_index", gte=kept_chunks),
+        with delete_purpose("prune"):
+            await store.delete_where(
+                all_of(
+                    Eq("doc_id", doc_id),
+                    Eq("doc_type", doc_type),
+                    Range("chunk_index", gte=kept_chunks),
+                )
             )
-        )
         record_qdrant_operation("delete", "success")
     except Exception as e:  # noqa: BLE001 — never fail a successful index
         # Metered, not just logged: swallowing the error is what keeps a
@@ -615,6 +622,16 @@ def ingested_byte_size(source_size: int | None, content: str) -> int:
     return len(content.encode("utf-8"))
 
 
+def _image_point_drop_due(doc_task: Any, content_type: str | None) -> bool:
+    """Whether a write without an image vector must drop the image point:
+    an image file while image vectors are on."""
+    return (
+        doc_task.doc_type == "file"
+        and image_vector_ready()
+        and base_mime(content_type or "").startswith("image/")
+    )
+
+
 async def _drop_stale_image_point(
     store: VectorStore, doc_task: Any, content_type: str | None
 ) -> None:
@@ -625,14 +642,11 @@ async def _drop_stale_image_point(
     can't reach the point: it has no ``chunk_index``. Skipped while the feature
     is off, when the points are inert and are reused if it comes back.
     """
-    if not (
-        doc_task.doc_type == "file"
-        and image_vector_ready()
-        and base_mime(content_type or "").startswith("image/")
-    ):
+    if not _image_point_drop_due(doc_task, content_type):
         return
     try:
-        await store.delete_chunks([payload_keys.image_point_id(doc_task.doc_id)])
+        with delete_purpose("image"):
+            await store.delete_chunks([payload_keys.image_point_id(doc_task.doc_id)])
     except Exception:  # noqa: BLE001
         # Best-effort: raising would retry the whole document and pay for its
         # embeddings again, or be suppressed by a dead-letter marker already
@@ -889,6 +903,178 @@ def upsert_batch_rows(store: object) -> int:
     return DEFAULT_UPSERT_BATCH_ROWS
 
 
+def combined_cleanup_delete(store: object) -> bool:
+    """Whether the store asks for the two-commit document write (ADR-047
+    §8). A store object without ``capabilities`` (a test double) does not."""
+    flag = getattr(
+        getattr(store, "capabilities", None), "combined_cleanup_delete", False
+    )
+    return flag is True
+
+
+async def _upsert_points(
+    store: VectorStore, points: list[ChunkRecord], trace_attributes: dict[str, Any]
+) -> None:
+    """Upsert a document's points in calls of the size the store asks for
+    (ADR-047 §4): each call is at least one commit, so a store with slow
+    commits asks for more rows. Raises when a call fails."""
+    batch_size = upsert_batch_rows(store)
+    with store_span(
+        "upsert",
+        store,
+        {
+            **trace_attributes,
+            "vector_store.point_count": len(points),
+            "vector_store.batch_size": batch_size,
+            "vector_store.batches": -(-len(points) // batch_size) if points else 0,
+        },
+    ):
+        for batch_start in range(0, len(points), batch_size):
+            batch_end = min(batch_start + batch_size, len(points))
+            await store.upsert_chunks(points[batch_start:batch_end])
+            if batch_end < len(points):
+                logger.debug(
+                    "Upserted batch %s/%s",
+                    batch_start // batch_size + 1,
+                    (len(points) + batch_size - 1) // batch_size,
+                )
+
+
+def cleanup_selection(
+    doc_task: Any, *, kept_chunks: int, drop_image: bool, clear_marker: bool = False
+) -> Filter | None:
+    """The rows a document write deletes after its upsert, as one ``Or``.
+
+    The same rows as today's separate calls: this user's placeholder of the
+    document (always due, since nothing tells whether one was written), the
+    image point when ``drop_image``, and the chunks from ``kept_chunks`` on
+    when ``kept_chunks > 0`` (a zero-point write never prunes). ``None``
+    when no clause is due, so the caller skips the delete: an empty delete
+    still commits on Lance. ``clear_marker`` adds the document's dead-letter
+    marker, of either kind (it replaces ``clear_dead_letter``'s own commit).
+    """
+    clauses: list[Filter] = [
+        _placeholder_selection(doc_task.doc_id, doc_task.doc_type, doc_task.user_id)
+    ]
+    if drop_image:
+        clauses.append(
+            all_of(
+                Eq("doc_id", doc_task.doc_id),
+                Eq("doc_type", "file"),
+                Eq(payload_keys.VECTOR_KIND, payload_keys.VECTOR_KIND_IMAGE),
+            )
+        )
+    if kept_chunks > 0:
+        clauses.append(
+            all_of(
+                Eq("doc_id", doc_task.doc_id),
+                Eq("doc_type", doc_task.doc_type),
+                Range("chunk_index", gte=kept_chunks),
+            )
+        )
+    if clear_marker:
+        clauses.append(dead_letter_selection(doc_task.doc_id, doc_task.doc_type))
+    return any_of(*clauses) if clauses else None
+
+
+async def write_document_points(
+    store: VectorStore,
+    doc_task: Any,
+    points: list[ChunkRecord],
+    *,
+    kept_chunks: int,
+    content_type: str | None,
+    image_written: bool,
+    trace_attributes: dict[str, Any] | None = None,
+    clear_marker: bool = False,
+) -> None:
+    """Write a document's points and remove what the write supersedes.
+
+    On a store that states ``combined_cleanup_delete`` (Lance, ADR-047 §8)
+    this is one ``write_document`` call: the upserts (in slices of
+    ``upsert_batch_rows``) and one delete of the placeholder, stale image
+    point and stale chunks (and, with ``clear_marker``, the document's
+    dead-letter marker of either kind), queued together so they normally
+    commit in one writer batch. The delete follows the upserts: a crash or
+    a failed delete leaves old rows next to new ones, never a document
+    without rows, and the next index removes them. A failed upsert raises
+    and deletes nothing; a failed delete is logged and metered.
+
+    Any other store (Qdrant, test doubles) keeps the four-call sequence:
+    placeholder delete, upserts, image point delete, prune.
+    """
+    attributes = trace_attributes or {}
+    drop_image = not image_written and _image_point_drop_due(doc_task, content_type)
+    if not combined_cleanup_delete(store):
+        # Delete placeholder before writing real vectors
+        # This prevents duplicates and cleans up the placeholder state
+        try:
+            await delete_placeholder_point(
+                doc_id=doc_task.doc_id,
+                doc_type=doc_task.doc_type,
+                user_id=doc_task.user_id,
+            )
+        except Exception as e:
+            # Log but don't fail indexing if placeholder deletion fails
+            logger.warning(
+                "Failed to delete placeholder for %s_%s: %s",
+                doc_task.doc_type,
+                doc_task.doc_id,
+                e,
+            )
+        await _upsert_points(store, points, attributes)
+        if not image_written:
+            await _drop_stale_image_point(store, doc_task, content_type)
+        await prune_stale_chunks(
+            store,
+            doc_id=doc_task.doc_id,
+            doc_type=doc_task.doc_type,
+            kept_chunks=kept_chunks,
+        )
+        return
+
+    selection = cleanup_selection(
+        doc_task,
+        kept_chunks=kept_chunks,
+        drop_image=drop_image,
+        clear_marker=clear_marker,
+    )
+    batch_size = upsert_batch_rows(store)
+    slices = [
+        points[start : start + batch_size]
+        for start in range(0, len(points), batch_size)
+    ]
+    # The flag means the store provides write_document (ADR-047 §8): the
+    # upserts and the cleanup delete are queued together, the delete
+    # follows them, and a failed upsert raises and deletes nothing.
+    with delete_purpose("cleanup"):
+        result = await cast(DocumentWriter, store).write_document(
+            slices,
+            selection,
+            attributes={
+                **attributes,
+                "vector_store.point_count": len(points),
+                "vector_store.batch_size": batch_size,
+                "vector_store.batches": len(slices),
+            },
+        )
+    if result.delete == "done":
+        record_qdrant_operation("delete", "success")
+    elif result.delete == "failed":
+        # Same reasoning as prune_stale_chunks: the upsert already landed, the
+        # leftovers are harmless until the next index of the document (or a
+        # dedup claim, or the startup sweep) removes them.
+        record_qdrant_operation("delete", "error")
+        error = result.error
+        logger.warning(
+            "Failed to delete the rows superseded by the write of %s_%s; "
+            "the next index retries",
+            doc_task.doc_type,
+            doc_task.doc_id,
+            exc_info=(type(error), error, error.__traceback__) if error else None,
+        )
+
+
 async def processor_task(
     worker_id: int,
     receive_stream: MemoryObjectReceiveStream[DocumentTask],
@@ -1089,14 +1275,14 @@ async def process_document(
     # already imports them via get_registry regardless). When tier is None neither
     # can be raised, so the guards below stay inert. Bound as a tuple so the guards
     # treat both identically: propagate untouched, never record an error/drop.
-    control_flow_excs: tuple[type[BaseException], ...] = ()
+    control_flow_excs: tuple[type[BaseException], ...] = (write_pacing.PrepareBusy,)
     if tier is not None:
         from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
             BatchPending,
             EscalateError,
         )
 
-        control_flow_excs = (EscalateError, BatchPending)
+        control_flow_excs = (EscalateError, BatchPending, write_pacing.PrepareBusy)
 
     start_time = time.time()
 
@@ -1441,7 +1627,18 @@ async def _index_document(
     belongs to and no caller has to remember to unlink it (see
     ``document_source.spool_target``).
     """
-    async with AsyncExitStack() as stack:
+    settings = get_settings()
+    # getattr: callers may pass a partial settings object (test doubles).
+    slots = getattr(settings, "ingest_prepare_slots", None)
+    # The prepare slot (INGEST_PREPARE_SLOTS) is taken before the first fetch
+    # and store write, and released before the document's store writes.
+    async with (
+        write_pacing.prepare_slot(
+            None if slots is None else int(slots),
+            float(getattr(settings, "ingest_prepare_wait_seconds", 600)),
+        ),
+        AsyncExitStack() as stack,
+    ):
         return await _index_document_inner(
             doc_task, nc_client, store, tier=tier, exit_stack=stack
         )
@@ -1503,6 +1700,9 @@ async def _index_document_inner(
         )
         == VERSION_CLAIMED
     ):
+        # Claimed: nothing more is prepared, so the placeholder delete (which
+        # may wait for a commit) runs without the prepare slot.
+        write_pacing.release_prepare_slot()
         await delete_placeholder_point(
             doc_id=doc_task.doc_id,
             doc_type=doc_task.doc_type,
@@ -1733,6 +1933,7 @@ async def _index_document_inner(
                 )
                 == VERSION_CLAIMED
             ):
+                write_pacing.release_prepare_slot()
                 await delete_placeholder_point(
                     doc_id=doc_task.doc_id,
                     doc_type=doc_task.doc_type,
@@ -1788,6 +1989,7 @@ async def _index_document_inner(
                     else None
                 ),
             ):
+                write_pacing.release_prepare_slot()
                 await delete_placeholder_point(
                     doc_id=doc_task.doc_id,
                     doc_type="file",
@@ -2329,7 +2531,7 @@ async def _index_document_inner(
                 (
                     dense_embeddings,
                     embed_tokens,
-                ) = await embedding_provider.embed_batch_with_usage(chunk_texts)
+                ) = await embedding_provider.embed_batch_for_indexing(chunk_texts)
             except Exception:
                 record_embedding(
                     "dense", provider, time.time() - embed_start, status="error"
@@ -2923,54 +3125,24 @@ async def _index_document_inner(
             )
         )
 
-    # Delete placeholder before writing real vectors
-    # This prevents duplicates and cleans up the placeholder state
-    try:
-        await delete_placeholder_point(
-            doc_id=doc_task.doc_id,
-            doc_type=doc_task.doc_type,
-            user_id=doc_task.user_id,
-        )
-    except Exception as e:
-        # Log but don't fail indexing if placeholder deletion fails
-        logger.warning(
-            "Failed to delete placeholder for %s_%s: %s",
-            doc_task.doc_type,
-            doc_task.doc_id,
-            e,
-        )
-
-    # Upsert in calls of the size the store asks for (ADR-047 §4): each call
-    # is at least one commit, so a store with slow commits asks for more rows.
-    BATCH_SIZE = upsert_batch_rows(store)
-    with trace_operation(
-        "vector_sync.qdrant_upsert",
-        attributes={
-            "vector_sync.point_count": len(points),
+    # Preparation is done: the store writes may wait without a slot.
+    write_pacing.release_prepare_slot()
+    clear_marker = doc_task.doc_type == "file" and bool(doc_task.etag)
+    # A combined-cleanup store deletes the marker in the document's cleanup
+    # delete (two commits per document, ADR-047 §8); others clear it below.
+    combined = combined_cleanup_delete(store)
+    await write_document_points(
+        store,
+        doc_task,
+        points,
+        kept_chunks=text_point_count,
+        content_type=content_type,
+        image_written=image_vector is not None,
+        trace_attributes={
             "vector_sync.collection": settings.get_collection_name(),
             "vector_sync.bboxes_count": len(chunk_bboxes),
-            "vector_sync.batch_size": BATCH_SIZE,
         },
-    ):
-        for batch_start in range(0, len(points), BATCH_SIZE):
-            batch_end = min(batch_start + BATCH_SIZE, len(points))
-            batch = points[batch_start:batch_end]
-            await store.upsert_chunks(batch)
-            if batch_end < len(points):
-                logger.debug(
-                    "Upserted batch %s/%s",
-                    batch_start // BATCH_SIZE + 1,
-                    (len(points) + BATCH_SIZE - 1) // BATCH_SIZE,
-                )
-
-    if image_vector is None:
-        await _drop_stale_image_point(store, doc_task, content_type)
-
-    await prune_stale_chunks(
-        store,
-        doc_id=doc_task.doc_id,
-        doc_type=doc_task.doc_type,
-        kept_chunks=text_point_count,
+        clear_marker=clear_marker and combined,
     )
 
     # A successful (re-)index supersedes any prior failure record: clear the
@@ -2991,7 +3163,7 @@ async def _index_document_inner(
     # record_index_failure upserts the same point ID, overwriting any stale
     # terminal marker with a soft one, so the document stays retryable either
     # way.
-    if doc_task.doc_type == "file" and doc_task.etag:
+    if clear_marker and not combined:
         await clear_dead_letter(doc_task.doc_id, doc_task.doc_type)
 
     # Report what was actually UPSERTED, not how many chunks were produced. The

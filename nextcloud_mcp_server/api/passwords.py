@@ -11,12 +11,14 @@ Passwords are validated against Nextcloud before being stored.
 """
 
 import base64
+import ipaddress
 import logging
 import re
 import time
-from collections import defaultdict
 from collections.abc import Callable
+from weakref import WeakValueDictionary
 
+import anyio
 import httpx2
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -46,64 +48,115 @@ NEXTCLOUD_VALIDATION_TIMEOUT = 10.0
 _OCS_SUCCESS_STATUSCODES = frozenset({100, 200})
 
 # Rate limiting configuration for app password provisioning
-# Limits: 5 attempts per user per hour
+# Limits: 5 attempts per client address and user per hour
 RATE_LIMIT_MAX_ATTEMPTS = 5
 RATE_LIMIT_WINDOW_SECONDS = 3600  # 1 hour
 
-# In-memory rate limiter storage
-# Structure: {user_id: [(timestamp, success), ...]}
-_rate_limit_attempts: dict[str, list[tuple[float, bool]]] = defaultdict(list)
+# Every credential check reaches Nextcloud from this server's one address, and
+# Nextcloud blocks an address for *all* users after more than 10 failed logins
+# in 30 minutes. One client may therefore add at most 9: 6 recorded failures
+# (the 7th closes the gate) plus 3 checks already in flight.
+ADDRESS_FAILURE_LIMIT = 7
+ADDRESS_FAILURE_WINDOW_SECONDS = 1800
+ADDRESS_MAX_CONCURRENT_CHECKS = 3
+_address_checks: WeakValueDictionary[str, anyio.Semaphore] = WeakValueDictionary()
+
+# Number of entries past which recording an attempt also drops expired ones.
+_RATE_LIMIT_SWEEP_AT = 1000
+
+# In-memory rate limiter storage: {(client network, user_id): [timestamp, ...]}.
+# An empty user_id holds the address's failures across all users.
+_rate_limit_attempts: dict[tuple[str, str], list[float]] = {}
 
 
-def _check_rate_limit(user_id: str) -> tuple[bool, int]:
-    """Check if user is rate limited for app password operations.
+def _client_network(request: Request) -> str:
+    """The caller's address: the TCP peer, or the client a trusted proxy reports
+    (``FORWARDED_ALLOW_IPS``). IPv6 is grouped by /64, since one caller can use
+    every address in it.
+    """
+    host = request.client.host if request.client else "unknown"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is None:
+            network = ipaddress.ip_network((int(address), 64), strict=False)
+            return str(network)
+        address = address.ipv4_mapped
+    return str(address)
+
+
+def _rate_limit_key(request: Request, user_id: str) -> tuple[str, str]:
+    """Key failed attempts by who is asking as well as whom they ask about.
+
+    A key of ``user_id`` alone let anyone who knew a username lock its owner out
+    (GHSA-x2cp-8fc4-m4x6).
+    """
+    return _client_network(request), user_id
+
+
+def _too_many_attempts(retry_after: int) -> JSONResponse:
+    return JSONResponse(
+        {
+            "success": False,
+            "error": f"Rate limit exceeded. Try again in {retry_after} seconds.",
+        },
+        status_code=429,
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _check_rate_limit(
+    key: tuple[str, str],
+    limit: int = RATE_LIMIT_MAX_ATTEMPTS,
+    window: int = RATE_LIMIT_WINDOW_SECONDS,
+) -> tuple[bool, int]:
+    """Check whether a caller is rate limited for app password operations.
 
     Implements a sliding window rate limiter to prevent brute-force attacks
     on the app password provisioning endpoint.
 
+    Counts every recorded attempt in the window. provision_app_password records
+    both successes and failures; the read/scope/status/delete routes (via
+    _authenticate_request) record only failures so legitimate polling with a
+    correct credential is never throttled.
+
     Args:
-        user_id: User identifier to check
+        key: Limiter key from ``_rate_limit_key``
+        limit: Attempts allowed within the window
+        window: Window in seconds, at most ``RATE_LIMIT_WINDOW_SECONDS``
 
     Returns:
         Tuple of (is_allowed, seconds_until_retry)
         - is_allowed: True if request should be allowed
         - seconds_until_retry: Seconds to wait if rate limited (0 if allowed)
     """
-    current_time = time.time()
-    window_start = current_time - RATE_LIMIT_WINDOW_SECONDS
-
-    # Clean up old attempts outside the window
-    _rate_limit_attempts[user_id] = [
-        (ts, success)
-        for ts, success in _rate_limit_attempts[user_id]
-        if ts > window_start
-    ]
-
-    # Count all recorded attempts in the window. provision_app_password records
-    # both successes and failures; the read/scope/status/delete routes (via
-    # _authenticate_request) record only failures so legitimate polling with a
-    # correct credential is never throttled.
-    recent_attempts = len(_rate_limit_attempts[user_id])
-
-    if recent_attempts >= RATE_LIMIT_MAX_ATTEMPTS:
-        # Find when the oldest attempt in the window will expire
-        oldest_attempt = min(ts for ts, _ in _rate_limit_attempts[user_id])
-        seconds_until_retry = int(
-            oldest_attempt + RATE_LIMIT_WINDOW_SECONDS - current_time
-        )
-        return False, max(1, seconds_until_retry)
-
+    now = time.time()
+    recent = [ts for ts in _rate_limit_attempts.get(key, []) if ts > now - window]
+    if len(recent) >= limit:
+        # Allowed again when the oldest attempt in the window expires
+        return False, max(1, int(min(recent) + window - now))
     return True, 0
 
 
-def _record_rate_limit_attempt(user_id: str, success: bool) -> None:
-    """Record an app password provisioning attempt for rate limiting.
+def _record_rate_limit_attempt(key: tuple[str, str]) -> None:
+    """Record an attempt for rate limiting, dropping expired ones.
 
     Args:
-        user_id: User identifier
-        success: Whether the attempt was successful
+        key: Limiter key from ``_rate_limit_key``
     """
-    _rate_limit_attempts[user_id].append((time.time(), success))
+    now = time.time()
+    window_start = now - RATE_LIMIT_WINDOW_SECONDS
+    recent = [ts for ts in _rate_limit_attempts.get(key, []) if ts > window_start]
+    _rate_limit_attempts[key] = [*recent, now]
+
+    # Nothing else evicts a caller that has gone quiet.
+    if len(_rate_limit_attempts) > _RATE_LIMIT_SWEEP_AT:
+        for stale in [
+            k for k, v in _rate_limit_attempts.items() if max(v) <= window_start
+        ]:
+            del _rate_limit_attempts[stale]
 
 
 def _extract_basic_auth(
@@ -298,6 +351,46 @@ async def _validate_nextcloud_credentials(
     return ocs_user_id, None
 
 
+async def validate_client_credentials(
+    request: Request,
+    nextcloud_host: str,
+    login_name: str,
+    password: str,
+    *,
+    invalid_credential_error: str = "Invalid app password",
+) -> tuple[str | None, JSONResponse | None]:
+    """:func:`_validate_nextcloud_credentials` for a credential a client sent.
+
+    Stops one address from getting this server blocked by Nextcloud, whatever
+    usernames it tries. Returns a **429** once the address has used up its
+    failures. Only rejected credentials count, not Nextcloud outages.
+    """
+    network = _client_network(request)
+    key = (network, "")
+    # Without the bound, parallel guesses would all pass the check before the
+    # first failure is recorded. Extra callers wait; they are not refused.
+    checks = _address_checks.setdefault(
+        network, anyio.Semaphore(ADDRESS_MAX_CONCURRENT_CHECKS)
+    )
+    async with checks:
+        is_allowed, retry_after = _check_rate_limit(
+            key, ADDRESS_FAILURE_LIMIT, ADDRESS_FAILURE_WINDOW_SECONDS
+        )
+        if not is_allowed:
+            logger.warning("Too many failed credentials from %s", network)
+            return None, _too_many_attempts(retry_after)
+
+        uid, error = await _validate_nextcloud_credentials(
+            nextcloud_host,
+            login_name,
+            password,
+            invalid_credential_error=invalid_credential_error,
+        )
+        if error is not None and error.status_code == 401:
+            _record_rate_limit_attempt(key)
+        return uid, error
+
+
 def _check_app_password_format(app_password: str) -> JSONResponse | None:
     """Shape guard for a provisioned app password (see ``APP_PASSWORD_PATTERN``).
 
@@ -343,11 +436,11 @@ async def _authenticate_request(
     that reads the body again afterwards is unaffected.
 
     Unless a ``validate_password`` hook rejects the credential early, each call
-    costs a Nextcloud OCS round-trip, so the per-user sliding-window rate limiter
-    shared with provisioning throttles brute-force. Only *failed* attempts are
-    recorded, so a legitimate client polling these endpoints with a correct
-    credential is never throttled — but repeated wrong passwords for a given user
-    hit the cap (``RATE_LIMIT_MAX_ATTEMPTS``/hour).
+    costs a Nextcloud OCS round-trip, so the sliding-window rate limiter shared
+    with provisioning throttles brute-force per client address and user. Only
+    *failed* attempts are recorded, so a legitimate client polling these endpoints
+    with a correct credential is never throttled — but repeated wrong passwords
+    for one user from one address hit the cap (``RATE_LIMIT_MAX_ATTEMPTS``/hour).
 
     ``validate_password`` is an optional hook run on the extracted password
     *after* the BasicAuth name check but *before* the OCS round-trip — used by
@@ -359,19 +452,15 @@ async def _authenticate_request(
     Nextcloud-canonical UID — otherwise ``("", "", error_response)`` with a
     ready-to-return :class:`JSONResponse`.
     """
-    # Extract + name-match FIRST, before touching rate-limit state. A missing,
-    # malformed, or wrong-username Authorization header is rejected immediately
-    # without consuming the victim's rate-limit budget — otherwise an
-    # unauthenticated request flood (no credential needed) could lock a victim
-    # out of their own endpoints (request-flood DoS vs. the brute-force the
-    # limiter is meant to stop).
+    # Extract + name-match FIRST, before touching rate-limit state: a missing,
+    # malformed, or wrong-username Authorization header is not a credential guess.
     username, password, error_response = _extract_basic_auth(request, path_user_id)
     if error_response is not None:
         return "", "", error_response
 
-    # Now throttle: only requests that present the victim's username (a genuine
-    # credential-guess attempt) count toward the per-user brute-force limiter.
-    is_allowed, retry_after = _check_rate_limit(path_user_id)
+    # Now throttle genuine credential guesses, before they reach Nextcloud.
+    rate_limit_key = _rate_limit_key(request, path_user_id)
+    is_allowed, retry_after = _check_rate_limit(rate_limit_key)
     if not is_allowed:
         logger.warning(
             "Rate limit exceeded for user-management request: %s", path_user_id
@@ -379,20 +468,13 @@ async def _authenticate_request(
         return (
             "",
             "",
-            JSONResponse(
-                {
-                    "success": False,
-                    "error": f"Rate limit exceeded. Try again in {retry_after} seconds.",
-                },
-                status_code=429,
-                headers={"Retry-After": str(retry_after)},
-            ),
+            _too_many_attempts(retry_after),
         )
 
     if validate_password is not None:
         format_error = validate_password(password)
         if format_error is not None:
-            _record_rate_limit_attempt(path_user_id, success=False)
+            _record_rate_limit_attempt(rate_limit_key)
             return "", "", format_error
 
     # Optional Nextcloud loginName from the body (OIDC users where UID !=
@@ -420,14 +502,15 @@ async def _authenticate_request(
             ),
         )
 
-    ocs_user_id, error_response = await _validate_nextcloud_credentials(
+    ocs_user_id, error_response = await validate_client_credentials(
+        request,
         nextcloud_host,
         login_name,
         password,
         invalid_credential_error=invalid_credential_error,
     )
     if error_response is not None:
-        _record_rate_limit_attempt(path_user_id, success=False)
+        _record_rate_limit_attempt(rate_limit_key)
         return "", "", error_response
 
     # The authenticated account must own the path UID. ``_extract_basic_auth``
@@ -436,7 +519,7 @@ async def _authenticate_request(
     # their own loginName (via the body) while targeting another user's path.
     if ocs_user_id != path_user_id:
         logger.warning("User ID mismatch in OCS response")
-        _record_rate_limit_attempt(path_user_id, success=False)
+        _record_rate_limit_attempt(rate_limit_key)
         return (
             "",
             "",
@@ -518,7 +601,7 @@ async def provision_app_password(request: Request) -> JSONResponse:
 
         notify_user_provisioned()
 
-        _record_rate_limit_attempt(path_user_id, success=True)
+        _record_rate_limit_attempt(_rate_limit_key(request, path_user_id))
         logger.info("Provisioned app password for user: %s", username)
 
         return JSONResponse(

@@ -215,6 +215,9 @@ _DEFAULTS: dict[str, Any] = {
     # Bearer token for GET /internal/vector-store/status; unset (the default)
     # leaves the route unregistered (404).
     "vector_store_status_token": None,
+    # Bearer token for POST /internal/vector-store/failed-documents/clear;
+    # unset (the default) leaves the route unregistered (404).
+    "vector_store_failures_token": None,
     # Vector sync
     "vector_sync_scan_interval": 300,
     # The scanner writes placeholders in groups: at this many documents, or
@@ -242,6 +245,9 @@ _DEFAULTS: dict[str, Any] = {
     "vector_ram_hnsw_overhead_factor": 1.5,
     "vector_sync_user_poll_interval": 60,
     "health_ready_refresh_interval": 15,
+    # Seconds between checks of Nextcloud's brute-force allowlist (Deck #2853).
+    # No rejecting validator: a value below 60 is raised to 60 by the loop.
+    "nextcloud_bruteforce_check_interval": 900,
     # Orphan-sweep at Pod startup (card #101). When True, delete any
     # placeholders carrying a different / absent ``instance_id`` before
     # the scanner's first cycle, so a Pod restart mid-batch doesn't
@@ -304,11 +310,23 @@ _DEFAULTS: dict[str, Any] = {
     "lance_index_cache_size_bytes": 512 * 1024 * 1024,
     "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
     "lance_preload_timeout_seconds": 120,
+    "lance_index_watch_seconds": 60,
     "lance_search_candidates": 40,
     "lance_write_batch_max_rows": 1000,
+    "lance_write_max_wait": "10s",
+    "lance_write_min_rows": 500,
+    "lance_write_queue_max_rows": 5000,
     "lance_write_conflict_rounds": 5,
+    "lance_write_retry_timeout_seconds": 120,
     "lance_version_retention": "1d",
     "lance_maintenance_interval": "1d",
+    "lance_index_build_max_rows": 1_000_000,
+    "lance_upkeep_small_fragments": 32,
+    "lance_upkeep_unindexed_rows": 10_000,
+    "lance_upkeep_min_interval": "10m",
+    "lance_key_index_unindexed_rows": 2_000,
+    # None: 50,000 in the API server when it runs the upkeep, else 200,000.
+    "lance_upkeep_vector_build_max_rows": None,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -439,6 +457,11 @@ _DEFAULTS: dict[str, Any] = {
     # else it serves, is its business. Raise it if yours has headroom — a CPU
     # cross-encoder almost certainly does not.
     "search_rerank_max_concurrency": 1,
+    # Extra concurrent embedding requests per process on the indexing path, on
+    # top of each document's own request (providers/fanout.py). None = the
+    # provider default: 4 for OpenAI-compatible/gateway/Mistral, 0 for Ollama.
+    # 0 = one request at a time per document. Sized once; needs a restart.
+    "embedding_extra_concurrent_requests": None,
     # TEXT index (with phrase matching) on chunk text, for algorithm="exact"
     # searches: every document containing a phrase. Built in the background on
     # startup; it costs disk and RAM roughly proportional to the indexed text.
@@ -699,6 +722,11 @@ _DEFAULTS: dict[str, Any] = {
     # (BatchPending -> retry_in), so a job never legitimately holds ``doing`` this
     # long; 1800s is deep headroom. (Deck: ingest doing-strand reclaim.)
     "ingest_doing_max_seconds": 1800,
+    # Per-process slots for a document's preparation (fetch, parse, chunking,
+    # embedding); None = no limit beyond job concurrency. A job that waits
+    # longer than INGEST_PREPARE_WAIT_SECONDS for one is deferred.
+    "ingest_prepare_slots": None,
+    "ingest_prepare_wait_seconds": 600,
     # Delete succeeded ingest jobs (keeps the queue table lean + the KEDA
     # queue-depth metric clean). Set false to retain succeeded rows for audit
     # (note: indexing success is also recorded in logs/metrics regardless).
@@ -945,6 +973,11 @@ _dynaconf = Dynaconf(
         ),
         Validator("SEARCH_RERANK_POOL_SIZE", gte=1),
         Validator("SEARCH_RERANK_MAX_CONCURRENCY", gte=1),
+        Validator(
+            "EMBEDDING_EXTRA_CONCURRENT_REQUESTS",
+            condition=lambda v: v is None or v >= 0,
+            messages={"condition": "EMBEDDING_EXTRA_CONCURRENT_REQUESTS must be >= 0"},
+        ),
         Validator("SEARCH_RERANK_TIMEOUT_SECONDS", gt=0),
         Validator("SEARCH_EMBEDDING_TIMEOUT_SECONDS", gt=0),
         Validator(
@@ -1286,6 +1319,15 @@ def get_document_processor_config() -> dict[str, Any]:
     return config
 
 
+def _upkeep_count(name: str, value: object) -> int:
+    """``value`` as an integer of at least 0, or ``ValueError`` naming it."""
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be 0 or a positive integer; got {value!r}")
+    return value
+
+
 def _positive_number(name: str, value: object, *, integer: bool = False) -> float:
     """Return ``value`` as a positive number, or raise ``ValueError`` naming it."""
     kind = "a positive integer" if integer else "a positive number"
@@ -1449,6 +1491,10 @@ class Settings:
     # Bearer token for GET /internal/vector-store/status (Deck #2699). The
     # route is registered only when vector sync is enabled and this is set.
     vector_store_status_token: str | None = None
+    # Bearer token for POST /internal/vector-store/failed-documents/clear
+    # (Deck #2826). Separate from the status token: that route only reads,
+    # this one deletes failure state. Registered only with vector sync on.
+    vector_store_failures_token: str | None = None
     # Internal URL override for webhook registration. Highest-priority
     # source for the URL we register with NC (above
     # nextcloud_mcp_server_url and the docker-detection fallback).
@@ -1509,6 +1555,9 @@ class Settings:
     # (app.py): keeps the Nextcloud/Qdrant snapshot warm off the probe path so
     # /health/ready never does external I/O (Deck #302).
     health_ready_refresh_interval: int = 15  # seconds
+    # Cadence of the brute-force allowlist check (capabilities.py). Values below
+    # 60 are raised to 60 when the loop starts, with one warning.
+    nextcloud_bruteforce_check_interval: int = 900  # seconds
     # System tag marking files for hybrid (dense + BM25 sparse) indexing. The
     # scanner indexes files carrying this tag and verify-on-read gates results
     # on current membership (ADR-019), so an untagged file drops out of search
@@ -1539,6 +1588,8 @@ class Settings:
             ),
             "LANCE_WRITE_BATCH_MAX_ROWS": (self.lance_write_batch_max_rows, 1000),
             "LANCE_WRITE_CONFLICT_ROUNDS": (self.lance_write_conflict_rounds, 5),
+            "LANCE_WRITE_MIN_ROWS": (self.lance_write_min_rows, 500),
+            "LANCE_WRITE_QUEUE_MAX_ROWS": (self.lance_write_queue_max_rows, 5000),
         }
         if self.vector_backend != "lance":
             changed = [
@@ -1588,6 +1639,12 @@ class Settings:
         lance_options.check_commit_mode(self.lance_commit)
         self.lance_version_retention_seconds()
         self.lance_maintenance_interval_seconds()
+        self.lance_index_build_max_rows_value()
+        self.lance_upkeep_small_fragments_value()
+        self.lance_upkeep_unindexed_rows_value()
+        self.lance_key_index_unindexed_rows_value()
+        self.lance_upkeep_min_interval_seconds()
+        self.lance_upkeep_vector_build_max_rows_value()
         dsn = self.lance_version_store_url()
         if self.lance_commit == "postgres" and dsn is None:
             raise lance_options.no_version_store_error()
@@ -1601,6 +1658,7 @@ class Settings:
             )
         for name, (value, _default) in lance_fields.items():
             lance_options.check_positive(name, value)
+        self._validate_lance_write_wait()
         lance_options.check_auto_or_positive("LANCE_NPROBES", self.lance_nprobes)
         lance_options.check_auto_or_positive(
             "LANCE_VECTOR_INDEX_PARTITIONS", self.lance_vector_index_partitions
@@ -1611,6 +1669,11 @@ class Settings:
             ("LANCE_PRELOAD_TIMEOUT_SECONDS", self.lance_preload_timeout_seconds),
         ):
             lance_options.check_positive(name, value)
+        if self.lance_index_watch_seconds < 0:
+            raise ValueError("LANCE_INDEX_WATCH_SECONDS must be 0 or more")
+        self.lance_write_retry_timeout_seconds = _positive_number(
+            "LANCE_WRITE_RETRY_TIMEOUT_SECONDS", self.lance_write_retry_timeout_seconds
+        )
         candidates = self.lance_search_candidates
         if (
             isinstance(candidates, bool)
@@ -1620,6 +1683,59 @@ class Settings:
             raise ValueError(
                 "LANCE_SEARCH_CANDIDATES must be 0 or a positive integer; "
                 f"got {candidates!r}"
+            )
+
+    def _validate_prepare_settings(self) -> None:
+        """INGEST_PREPARE_* and the bound on a live job's time in ``doing``
+        (ADR-047 §8): the prepare wait plus two write waits must stay within
+        half of INGEST_DOING_MAX_SECONDS."""
+        slots = self.ingest_prepare_slots
+        if isinstance(slots, str):
+            slots = slots.strip() or None
+        if slots is not None:
+            if isinstance(slots, str) and slots.isdigit():
+                slots = int(slots)
+            if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
+                raise ValueError(
+                    "INGEST_PREPARE_SLOTS must be a positive integer; "
+                    f"got {self.ingest_prepare_slots!r}"
+                )
+        self.ingest_prepare_slots = slots
+        self.ingest_prepare_wait_seconds = _positive_number(
+            "INGEST_PREPARE_WAIT_SECONDS", self.ingest_prepare_wait_seconds
+        )
+        if self.vector_backend != "lance":
+            write_wait = 0
+        else:
+            write_wait = self.lance_write_max_wait_seconds()
+        prepare_wait = self.ingest_prepare_wait_seconds if slots is not None else 0
+        if prepare_wait + 2 * write_wait > self.ingest_doing_max_seconds / 2:
+            raise ValueError(
+                "INGEST_PREPARE_WAIT_SECONDS + 2 x LANCE_WRITE_MAX_WAIT must not "
+                "exceed half of INGEST_DOING_MAX_SECONDS; got "
+                f"{prepare_wait:g} + 2 x {write_wait} > "
+                f"{self.ingest_doing_max_seconds} / 2"
+            )
+
+    def lance_write_max_wait_seconds(self) -> int:
+        """LANCE_WRITE_MAX_WAIT in seconds (0 = writes never wait)."""
+        return lance_options.parse_duration(
+            "LANCE_WRITE_MAX_WAIT", self.lance_write_max_wait
+        )
+
+    def _validate_lance_write_wait(self) -> None:
+        """Startup checks of the batched-write wait (ADR-047 §8)."""
+        self.lance_write_max_wait_seconds()
+        if self.lance_write_min_rows > self.lance_write_batch_max_rows:
+            raise ValueError(
+                "LANCE_WRITE_MIN_ROWS must not exceed LANCE_WRITE_BATCH_MAX_ROWS; "
+                f"got {self.lance_write_min_rows} > {self.lance_write_batch_max_rows}"
+            )
+        if self.lance_write_queue_max_rows < self.lance_write_batch_max_rows:
+            raise ValueError(
+                "LANCE_WRITE_QUEUE_MAX_ROWS must be at least "
+                "LANCE_WRITE_BATCH_MAX_ROWS; got "
+                f"{self.lance_write_queue_max_rows} < {self.lance_write_batch_max_rows}"
             )
 
     def lance_s3_settings(self) -> lance_options.S3Settings:
@@ -1643,6 +1759,63 @@ class Settings:
         """LANCE_MAINTENANCE_INTERVAL in seconds (0 = off); ValueError when invalid."""
         return lance_options.parse_duration(
             "LANCE_MAINTENANCE_INTERVAL", self.lance_maintenance_interval
+        )
+
+    def lance_index_build_max_rows_value(self) -> int:
+        """LANCE_INDEX_BUILD_MAX_ROWS (0 = off); ValueError when invalid."""
+        value = self.lance_index_build_max_rows
+        if isinstance(value, str) and value.strip().isdigit():
+            value = int(value.strip())
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                "LANCE_INDEX_BUILD_MAX_ROWS must be 0 or a positive integer; "
+                f"got {value!r}"
+            )
+        return value
+
+    def lance_upkeep_vector_build_max_rows_value(self) -> int:
+        """LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS (0 = off); ValueError when invalid.
+
+        Unset: 50,000 where the API server runs the upkeep (no
+        ``INGEST_QUEUE=postgres``), else 200,000. A build at 200,000 rows of
+        1,024 dimensions peaked at about 1.5 GB (ADR-047 §11), above an API
+        server's 1Gi limit.
+        """
+        value = self.lance_upkeep_vector_build_max_rows
+        if value is None or (isinstance(value, str) and not value.strip()):
+            postgres = (self.ingest_queue or "").strip().lower() == "postgres"
+            return 200_000 if postgres else 50_000
+        if isinstance(value, str) and value.strip().isdigit():
+            value = int(value.strip())
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                "LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS must be 0 or a positive "
+                f"integer; got {value!r}"
+            )
+        return value
+
+    def lance_upkeep_small_fragments_value(self) -> int:
+        """LANCE_UPKEEP_SMALL_FRAGMENTS; ValueError when invalid."""
+        return _upkeep_count(
+            "LANCE_UPKEEP_SMALL_FRAGMENTS", self.lance_upkeep_small_fragments
+        )
+
+    def lance_upkeep_unindexed_rows_value(self) -> int:
+        """LANCE_UPKEEP_UNINDEXED_ROWS; ValueError when invalid."""
+        return _upkeep_count(
+            "LANCE_UPKEEP_UNINDEXED_ROWS", self.lance_upkeep_unindexed_rows
+        )
+
+    def lance_key_index_unindexed_rows_value(self) -> int:
+        """LANCE_KEY_INDEX_UNINDEXED_ROWS; ValueError when invalid."""
+        return _upkeep_count(
+            "LANCE_KEY_INDEX_UNINDEXED_ROWS", self.lance_key_index_unindexed_rows
+        )
+
+    def lance_upkeep_min_interval_seconds(self) -> int:
+        """LANCE_UPKEEP_MIN_INTERVAL in seconds (0 = off); ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_UPKEEP_MIN_INTERVAL", self.lance_upkeep_min_interval
         )
 
     def lance_version_store_url(self) -> str | None:
@@ -1727,16 +1900,42 @@ class Settings:
     lance_index_cache_size_bytes: int = 512 * 1024 * 1024
     lance_metadata_cache_size_bytes: int = 64 * 1024 * 1024
     lance_preload_timeout_seconds: int = 120
+    # Seconds between the API server's checks for a new or updated index to
+    # warm in the background (ADR-047 §13); 0 turns the watcher off.
+    lance_index_watch_seconds: int = 60
     # Candidates the dense search re-ranks with full vectors; 0 = off.
     lance_search_candidates: int = 40
     # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).
     lance_write_batch_max_rows: int = 1000
+    # Batched writes that may wait (ADR-047 §8): the longest wait of an
+    # ingest write for more documents (0 = off), the rows that end it, and
+    # the rows the writer's queue may hold.
+    lance_write_max_wait: str | int = "10s"
+    lance_write_min_rows: int = 500
+    lance_write_queue_max_rows: int = 5000
     # Commits one read-derived payload update may make after conflicts.
     lance_write_conflict_rounds: int = 5
+    # Seconds Lance's own conflict retries of a write may take (ADR-047 §8).
+    lance_write_retry_timeout_seconds: float | int | str = 120
     # Maintenance (ADR-047 §10): versions older than the retention are
     # removed; the in-process schedule runs once per interval (0 = off).
     lance_version_retention: str | int = "1d"
     lance_maintenance_interval: str | int = "1d"
+    # The ``vector-store maintain`` command builds no index on a table with
+    # more rows than this (0 = it never builds); ``build-index`` has no limit.
+    lance_index_build_max_rows: int | str = 1_000_000
+    # Upkeep during imports (ADR-047 §11): a bounded compaction and index
+    # update once the table has this many small fragments or unindexed rows,
+    # at most once per interval (0 = off).
+    lance_upkeep_small_fragments: int | str = 32
+    lance_upkeep_unindexed_rows: int | str = 10_000
+    lance_upkeep_min_interval: str | int = "10m"
+    # Key-index refresh during imports (ADR-047 §11): the write-path BTREEs
+    # are updated once the ``id`` index misses this many rows (0 = off).
+    lance_key_index_unindexed_rows: int | str = 2_000
+    # The upkeep builds a missing vector index on a table of at most this
+    # many rows (0 = it never builds); above it the daily job builds.
+    lance_upkeep_vector_build_max_rows: int | str | None = None
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333
@@ -1834,6 +2033,7 @@ class Settings:
     search_rerank_timeout_seconds: float = 30.0
     search_embedding_timeout_seconds: float = 10.0
     search_rerank_max_concurrency: int = 1
+    embedding_extra_concurrent_requests: int | None = None
     exact_match_index_enabled: bool = True
     # Greedy page-packing (Deck #636). When True, the page-aware chunker merges
     # consecutive sub-budget pages into one chunk (page-range citation via
@@ -2069,6 +2269,8 @@ class Settings:
     mcp_role: str = "all"  # api | worker | all (Deck #183 two-pod model)
     ingest_stalled_job_seconds: int = 300  # crashed-worker reclaim threshold
     ingest_doing_max_seconds: int = 1800  # backstop: reclaim live-worker doing strands
+    ingest_prepare_slots: int | str | None = None  # per-process prepare limit
+    ingest_prepare_wait_seconds: float | int | str = 600  # then deferred
     ingest_delete_succeeded_jobs: bool = True  # drop succeeded ingest jobs
     ingest_listen_notify: bool = True  # False = poll-only (txn-mode pooler, Deck #424)
     ingest_escalation_enabled: bool = True  # per-tier queue-hop (Deck #323)
@@ -2198,6 +2400,7 @@ class Settings:
                 f"got {self.vector_backend!r}"
             )
         self._validate_lance_settings()
+        self._validate_prepare_settings()
 
         # Ensure mutual exclusivity
         if self.qdrant_url and self.qdrant_location:

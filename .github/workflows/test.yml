@@ -124,7 +124,7 @@ jobs:
       # "pyroscope-io==1.1.0 ... marked as --no-build but has no binary
       # distribution".
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Build the wheels
@@ -194,6 +194,8 @@ jobs:
             AI_NOTICE_PRIVATE_L1_FILE=Example Operator Private Name
 
   integration-test:
+    # Release PRs change only versions and the changelog.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     runs-on: ubuntu-latest
     # Multi-user compatibility remains exercised and visible, but its unowned
     # lanes do not block a Personal release. The single-user lane remains hard
@@ -651,6 +653,8 @@ jobs:
   # docling-serve-cpu image is large, CPU OCR is slow, and it needs no Nextcloud
   # version matrix — a single NC image (the compose default) is enough.
   docling-integration:
+    # Release PRs change only versions and the changelog.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     name: integration (docling)
     runs-on: ubuntu-latest
     needs: [linting]
@@ -792,6 +796,8 @@ jobs:
   # Its own job for the same reason as docling: an extra large image, and no
   # need for the Nextcloud version matrix.
   collabora-integration:
+    # Release PRs change only versions and the changelog.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     name: integration (collabora)
     runs-on: ubuntu-latest
     needs: [linting]

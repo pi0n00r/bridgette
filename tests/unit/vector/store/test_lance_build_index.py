@@ -89,6 +89,42 @@ def _invoke(monkeypatch, settings_fn, *args: str):
     return CliRunner().invoke(cli_mod.cli, ["vector-store", "build-index", *args])
 
 
+@pytest.fixture
+def root_handlers():
+    root = logging.getLogger()
+    saved, level = list(root.handlers), root.level
+    yield
+    root.handlers[:] = saved
+    root.setLevel(level)
+
+
+def test_build_index_logs_in_the_configured_json_format(
+    tmp_path, monkeypatch, root_handlers
+):
+    """Deck card #2823: the command uses setup_logging, not basicConfig."""
+    import json  # noqa: PLC0415
+
+    from nextcloud_mcp_server.observability import logging_config  # noqa: PLC0415
+
+    monkeypatch.setattr(cli_mod, "setup_logging", logging_config.setup_logging)
+    _bare_table(tmp_path, 64)
+    result = _invoke(
+        monkeypatch, lambda: _settings(tmp_path, log_format="json"), "--only", "text"
+    )
+    assert result.exit_code == 0, result.output
+    records = []
+    for line in result.output.splitlines():
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    assert any(
+        r.get("name") == "root" and "Logging configured" in r.get("message", "")
+        for r in records
+    ), result.output
+    assert all({"level", "name", "message"} <= set(r) for r in records)
+
+
 # --- AC-1: what each run builds ------------------------------------------------
 
 
@@ -328,6 +364,39 @@ def test_one_conflict_is_retried(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert len(calls) == 2
     assert "dense" in _indexes(store.uri)
+
+
+def test_too_many_writers_is_retried(tmp_path, monkeypatch):
+    store = _bare_table(tmp_path, 64)
+    original = LanceVectorStore.build_vector_index
+    calls: list[int] = []
+
+    def flaky(self: LanceVectorStore) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("Too many concurrent writers. Attempted 5 times.")
+        original(self)
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", flaky)
+    result = _invoke(monkeypatch, lambda: _settings(tmp_path), "--only", "vector")
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 2
+    assert "dense" in _indexes(store.uri)
+
+
+def test_non_retryable_conflict_exits_1_without_a_repeat(tmp_path, monkeypatch):
+    _bare_table(tmp_path, 64)
+    calls: list[int] = []
+
+    def lost(self: LanceVectorStore) -> None:
+        calls.append(1)
+        raise CommitConflictError("incompatible", retryable=False)
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", lost)
+    result = _invoke(monkeypatch, lambda: _settings(tmp_path), "--only", "vector")
+    assert result.exit_code == 1
+    assert len(calls) == 1
+    assert "lost to a concurrent change" in result.output
 
 
 def test_conflict_on_every_attempt_exits_1_and_keeps_writes(tmp_path, monkeypatch):
