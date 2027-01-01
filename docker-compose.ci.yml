@@ -16,3 +16,4 @@ services:
   app:
     volumes:
       - ./third_party/oidc:/opt/apps/oidc:ro
+      - ./tests/fixtures/php-ci-opcache.ini:/usr/local/etc/php/conf.d/zz-ci-opcache.ini:ro
