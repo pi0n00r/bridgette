@@ -7,7 +7,7 @@ that, plus that the module-level gates do not hide tools of installed apps from
 the running MCP service.
 
 Deliberately **non-mutating**: the single-user integration lane runs with
-``-n 4 --dist loadfile``, so ``occ app:disable`` here would race the Cookbook,
+``-n 2 --dist loadfile``, so ``occ app:disable`` here would race the Cookbook,
 Deck and Talk tests on other workers. The disable/re-enable round trip is a
 documented manual check instead (docs/configuration.md → Capability-Gated
 Tools).

@@ -266,11 +266,12 @@ jobs:
             # localhost:8081 (tests/conftest.py), so parallel workers collide.
             # --dist loadfile keeps each file on one worker, so intra-file
             # ordering and module-scoped fixtures still hold; the shared
-            # Nextcloud is safe because the resource fixtures name everything
-            # with a uuid suffix.
+            # Nextcloud is shared by the workers. Two workers reduce peak
+            # load after connection drops under four-worker NC34/NC35 CI;
+            # resource fixtures name everything with a uuid suffix.
             extra-args: >-
               --ignore=tests/integration/test_qdrant_collection_creation.py
-              -n 4 --dist loadfile
+              -n 2 --dist loadfile
 
           - mode: multi-user-basic
             profile: multi-user-basic
